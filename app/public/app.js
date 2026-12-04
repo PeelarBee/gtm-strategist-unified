@@ -75,6 +75,9 @@ class ServerStore {
   }
   savePlan(plan) { return this.req('PUT', `api/plans/${plan.id}`, plan); }
   deletePlan(projectId) { return this.req('DELETE', `api/plans/${projectId}`); }
+  listSources(projectId) { return this.req('GET', `api/projects/${projectId}/sources`); }
+  saveSource(src) { return this.req('PUT', `api/sources/${src.id}`, src); }
+  deleteSource(id) { return this.req('DELETE', `api/sources/${id}`); }
   async exportFile(filename, text) { // local server: an ordinary browser download
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([text], { type: filename.endsWith('.pdf') ? 'application/pdf' : 'text/markdown;charset=utf-8' }));
@@ -131,6 +134,7 @@ class ClaudeDbStore {
   async getProject(id) { const s = await this.col.doc(`p_${id}`).get(); if (!s.exists) throw new Error('Project not found'); return structuredClone(s.data()); }
   async deleteProject(id) {
     for (const r of await this.listRuns(id)) await this.col.doc(`r_${r.id}`).delete();
+    for (const x of await this.listSources(id)) await this.col.doc(`s_${x.id}`).delete();
     await this.col.doc(`plan_${id}`).delete();
     await this.col.doc(`p_${id}`).delete();
   }
@@ -146,6 +150,12 @@ class ClaudeDbStore {
   async getPlan(projectId) { const s = await this.col.doc(`plan_${projectId}`).get(); return s.exists ? structuredClone(s.data()) : null; }
   async savePlan(plan) { await this.col.doc(`plan_${plan.id}`).set(plan); return plan; }
   async deletePlan(projectId) { await this.col.doc(`plan_${projectId}`).delete(); }
+  async listSources(projectId) {
+    const snap = await this.col.where('kind', '==', 'source').where('projectId', '==', projectId).get();
+    return snap.docs.map((d) => structuredClone(d.data())).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+  async saveSource(src) { await this.col.doc(`s_${src.id}`).set(src); return src; }
+  async deleteSource(id) { await this.col.doc(`s_${id}`).delete(); }
   async exportFile(filename, text) { // claude.ai: the viewer confirms the download
     const dl = await window.claude.use('downloads');
     if (!dl) throw Object.assign(new Error('Downloads are not available in this view. Use Copy Markdown instead.'), { code: 'unavailable' });
@@ -173,15 +183,16 @@ class ClaudeDbStore {
       status: 'running', stage: 'routing', backend: 'claude.ai', model: 'claude.ai (complex tier)',
       agent: { commit: this.version.commit, upstream: this.version.upstream },
       input: { projectName: project.name, context: project.context || {}, company: { name: company.name, offering: company.offering || '', notes: company.notes || '', website: company.website || '' } },
-      sent: C.sendManifest(company, project, priorRuns),
     };
+    const sources = await this.listSources(project.id).catch(() => []);
+    run.sent = C.sendManifest(company, project, priorRuns, sources);
     runsInPage.add(run.id);
     const ref = this.col.doc(`r_${run.id}`);
     const save = async (patch) => { Object.assign(run, patch); onUpdate(structuredClone(run)); await ref.set(run); };
     await save({});
     const t0 = Date.now();
     try {
-      const ctxMd = C.contextMarkdown(company, project);
+      const ctxMd = C.contextMarkdown(company, project, sources);
       const priorMd = C.priorOutputsMarkdown(priorRuns);
       const routeText = C.routePrompt(this.sources, ctxMd, priorMd);
       const r1 = await this.sample.json(routeText, { modelTier: 'default', effort: 'medium', cache: false, signal });
@@ -225,6 +236,7 @@ const S = {
   dirty: false, saving: false, lastError: null,
   runs: [], selectedRunId: null, live: new Map(), // projectId -> {run, ctl}
   plan: null, planError: null, // the open project's plan (Screen 3)
+  sources: [], sourceBusy: '', // the open project's files and notes
 };
 const byName = (a, b) => (a.name || '').localeCompare(b.name || '');
 const companyOf = (id) => S.companies.find((c) => c.id === id);
@@ -248,7 +260,8 @@ async function go(view, { skipGuard = false } = {}) {
     catch { S.draft = structuredClone(projectOf(view.id)); }
     view.step = view.step || 'context';
     await loadRuns(view.id);
-    S.plan = null; S.planError = null;
+    S.plan = null; S.planError = null; S.sourceBusy = '';
+    try { S.sources = await S.store.listSources(view.id); } catch { S.sources = []; }
     try { S.plan = await S.store.getPlan(view.id); } catch (e) { S.planError = e.message || String(e); }
     const tag = `project-${view.id}${view.step === 'context' ? '' : '-' + view.step}`;
     lsSet('gtm:last', tag);
@@ -476,6 +489,7 @@ function viewProject() {
         <div class="row2">${MORE_SHORT.map((f) => fieldHtml({ ...f, short: true }, ctx[f.key], 'pj')).join('')}</div>
         ${MORE.map((f) => fieldHtml(f, ctx[f.key], 'pj')).join('')}
       </details>
+      ${sourcesSection()}
       <div class="danger-zone"><p>Delete this project and everything saved in it. Other projects are not affected.</p><button class="btn danger-ghost" type="button" id="delete-project">Delete project</button></div>
     </form>
     <aside class="rail">
@@ -496,6 +510,120 @@ function privacyCard() {
     <dl class="kv"><dt>Stored</dt><dd>${esc(S.store.label)}</dd><dt>Sent to a model</dt><dd>Only when you press Run GTM analysis: this project's saved context, company details and earlier results.</dd></dl>
     <button class="link-btn" type="button" data-privacy>Details and deleting data</button></div>`;
 }
+
+/* ---------- Files and notes (project context) ----------
+   Notes and uploaded files are stored per project as text only. Text files are
+   read as-is; PDFs are read in the browser with pdf.js. The original file is
+   not kept. Their text goes to the model only when you run an analysis. */
+const SRC_ACCEPT = '.txt,.md,.markdown,.csv,.tsv,.json,.pdf';
+const SRC_MAX_BYTES = 15 * 1024 * 1024;
+const SRC_MAX_CHARS = 200000;
+const fmtChars = (n) => n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k characters` : `${n} characters`;
+function sourcesSection() {
+  const C = window.GTMAgentCore; const plan = C.sourcesForPrompt(S.sources);
+  const sent = plan.reduce((a, x) => a + (x.sentChars || 0), 0);
+  const byId = Object.fromEntries(plan.map((x) => [x.id, x]));
+  return `<section class="section" id="sources"><h2>Files and notes</h2>
+    <p class="hint">Add notes or upload files (.txt, .md, .csv, .json, PDF). The agent reads their text when you run the analysis. Only the text is kept, not the original file. Saved as soon as you add them.</p>
+    ${S.sources.length ? `<ul class="src-list">${S.sources.map((x) => { const p = byId[x.id] || {}; return `<li class="src">
+      <div class="src-top"><span class="pill ${x.type === 'note' ? 'note' : 'file'}">${x.type === 'note' ? 'Note' : esc((x.ext || 'file').toUpperCase())}</span>
+        <strong class="src-name">${esc(x.name)}</strong>
+        <button class="icon-btn" type="button" data-src-del="${esc(x.id)}" aria-label="Remove ${esc(x.name)}">Remove</button></div>
+      <p class="small">${fmtChars(x.text.length)}${x.pages ? ` · ${x.pages} page${x.pages === 1 ? '' : 's'}` : ''}${x.truncatedAtImport ? ' · long file, first 200k characters kept' : ''} · added ${esc(fmtTime(x.createdAt))}${p.sentChars === 0 ? ' · <strong>over the size limit, not sent</strong>' : p.cut ? ` · first ${fmtChars(p.sentChars)} sent` : ''}</p>
+      <details class="more"><summary class="small">View text</summary><pre class="src-text">${esc(x.text.slice(0, 4000))}${x.text.length > 4000 ? '\n…' : ''}</pre></details>
+    </li>`; }).join('')}</ul>
+    <p class="small">${fmtChars(sent)} of ${fmtChars(C.SOURCE_BUDGET.total)} will be sent with the next analysis${plan.some((x) => x.cut) ? '. Notes go first; long files are cut' : ''}.</p>` : ''}
+    <div class="src-add">
+      <div class="field"><label for="note-title">New note</label><input type="text" id="note-title" placeholder="Title, e.g. Call with Product, Dec 3" maxlength="120"></div>
+      <div class="field"><label for="note-text" class="sr-only">Note text</label><textarea id="note-text" rows="4" placeholder="Anything the agent should know: meeting notes, quotes, numbers, decisions."></textarea></div>
+      <div class="actions" style="margin-top:10px">
+        <button class="btn ghost" type="button" data-note-add>Add note</button>
+        <label class="btn ghost file-btn">Upload files<input type="file" id="src-file" multiple accept="${SRC_ACCEPT}"></label>
+        <span class="small" id="src-status" role="status" aria-live="polite">${esc(S.sourceBusy)}</span>
+      </div>
+    </div></section>`;
+}
+let pdfjsPromise = null;
+function loadPdfjs() { // pdf.js runs on this page (no worker thread, no network for the PDF itself)
+  if (window.pdfjsLib && globalThis.pdfjsWorker) return Promise.resolve(window.pdfjsLib);
+  pdfjsPromise ||= (async () => {
+    const add = (attrs) => new Promise((res, rej) => { const el = document.createElement('script'); Object.assign(el, attrs); el.onload = res; el.onerror = () => rej(new Error('PDF reader could not load')); document.head.append(el); if (attrs.text) res(); });
+    const embedded = [document.getElementById('pdfjs-worker'), document.getElementById('pdfjs-lib')];
+    if (embedded[0] && embedded[1]) { for (const e of embedded) await add({ text: e.textContent }); }
+    else { await add({ src: 'vendor/pdf.worker.min.js' }); await add({ src: 'vendor/pdf.min.js' }); }
+    if (!window.pdfjsLib || !globalThis.pdfjsWorker) throw new Error('PDF reader could not start in this view');
+    return window.pdfjsLib;
+  })().catch((e) => { pdfjsPromise = null; throw e; });
+  return pdfjsPromise;
+}
+async function pdfText(file, onPage) {
+  const lib = await loadPdfjs();
+  const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false, disableFontFace: true, useSystemFonts: false }).promise;
+  const parts = []; let total = 0;
+  try {
+    for (let i = 1; i <= doc.numPages && total < SRC_MAX_CHARS; i++) {
+      onPage?.(i, doc.numPages);
+      const tc = await (await doc.getPage(i)).getTextContent();
+      const t = tc.items.map((it) => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (t) { parts.push(`[Page ${i}]\n${t}`); total += t.length; }
+    }
+  } finally { doc.destroy(); }
+  return { text: parts.join('\n\n'), pages: doc.numPages };
+}
+async function addFiles(files) {
+  const pid = S.view.id; const p = projectOf(pid) || S.draft;
+  const setBusy = (m) => { S.sourceBusy = m; const el = $('#src-status'); if (el) el.textContent = m; };
+  let added = 0; const problems = [];
+  for (const file of files) {
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    try {
+      if (!SRC_ACCEPT.split(',').includes('.' + ext)) throw new Error('this file type is not supported yet. Paste its text into a note.');
+      if (file.size > SRC_MAX_BYTES) throw new Error('larger than 15 MB.');
+      setBusy(`Reading ${file.name}…`);
+      let text, pages;
+      if (ext === 'pdf') ({ text, pages } = await pdfText(file, (i, n) => setBusy(`Reading ${file.name}: page ${i} of ${n}…`)));
+      else text = (await file.text()).replace(/\r\n?/g, '\n');
+      text = text.replace(/\u0000/g, '').trim();
+      if (!text) throw new Error(ext === 'pdf' ? 'no readable text (it may be a scanned image). Paste the key points into a note.' : 'the file is empty.');
+      const src = { kind: 'source', id: newId(), projectId: pid, companyId: p.companyId, type: 'file', name: file.name.slice(0, 160), ext, size: file.size, pages: pages || null,
+        text: text.slice(0, SRC_MAX_CHARS), truncatedAtImport: text.length > SRC_MAX_CHARS, createdAt: nowIso() };
+      await S.store.saveSource(src);
+      if (S.view.id === pid) S.sources.push(src);
+      added++;
+    } catch (e) { problems.push(`${file.name}: ${e.message || e}`); }
+  }
+  S.sourceBusy = '';
+  if (S.view.kind === 'project' && S.view.id === pid) rerenderSources();
+  if (problems.length) await ask({ title: problems.length === files.length ? 'Could not add the file' : 'Some files were not added', body: `<ul>${problems.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>`, buttons: [{ v: 'ok', label: 'OK', cls: 'primary' }] });
+  else if (added) toast(`${added} file${added === 1 ? '' : 's'} added`);
+}
+function rerenderSources() { // refresh only this section so unsaved context edits stay
+  const el = $('#sources'); if (!el) return;
+  const t = document.createElement('div'); t.innerHTML = sourcesSection(); el.replaceWith(t.firstElementChild);
+}
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'src-file' && e.target.files?.length) { const fl = [...e.target.files]; e.target.value = ''; addFiles(fl); }
+});
+document.addEventListener('submit', (e) => { if (e.target.id === 'ctx-form') e.preventDefault(); });
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-note-add],[data-src-del]');
+  if (!t || S.view.kind !== 'project') return;
+  const pid = S.view.id; const p = projectOf(pid) || S.draft;
+  if (t.hasAttribute('data-note-add')) {
+    const title = $('#note-title').value.trim(); const text = $('#note-text').value.trim();
+    if (!text) { $('#note-text').focus(); toast('Write the note first'); return; }
+    const src = { kind: 'source', id: newId(), projectId: pid, companyId: p.companyId, type: 'note', name: title || `Note, ${fmtTime(nowIso())}`, text: text.slice(0, SRC_MAX_CHARS), createdAt: nowIso() };
+    t.disabled = true;
+    try { await S.store.saveSource(src); S.sources.push(src); rerenderSources(); toast('Note added'); $('[data-note-add]')?.focus(); }
+    catch (err) { t.disabled = false; toast(`Could not add the note: ${err.message}`); }
+  } else {
+    const x = S.sources.find((y) => y.id === t.dataset.srcDel); if (!x) return;
+    const v = await ask({ title: `Remove “${x.name}”?`, body: '<p>Its text is deleted from this project. Earlier analyses keep what they already used.</p>', buttons: [{ v: 'no', label: 'Cancel', cls: 'ghost' }, { v: 'yes', label: 'Remove', cls: 'danger' }] });
+    if (v !== 'yes') return;
+    try { await S.store.deleteSource(x.id); S.sources = S.sources.filter((y) => y.id !== x.id); rerenderSources(); toast('Removed'); }
+    catch (err) { toast(`Could not remove: ${err.message}`); }
+  }
+});
 
 /* ---------- Screen 2: Recommendation ---------- */
 const FIELD_LABELS = Object.fromEntries([...CORE, ...MORE, ...MORE_SHORT].map((f) => [f.key, f.label.replace(/\?$/, '')]));
@@ -618,6 +746,7 @@ function viewRecommendation() {
           <li>This project's saved context (${r.n} of 5 main fields, plus any extra context)</li>
           <li>${esc(c?.name)} company details</li>
           <li>Up to 3 earlier results from this project</li>
+          <li>${S.sources.length ? `${S.sources.length} file${S.sources.length === 1 ? '' : 's'} and note${S.sources.length === 1 ? '' : 's'} (text only)` : 'No files or notes added'}</li>
           <li>The agent's instructions: SKILL.md, FRAMEWORK.md, LIBRARY.md, then the selected workflow and reference sections</li>
         </ul>
         <p class="small" style="margin-top:8px"><strong>Model:</strong> ${esc(ms.label)}</p>
@@ -688,6 +817,7 @@ function resultView(run) {
     ${run.usage ? `<dt>Tokens</dt><dd>${run.usage.input_tokens} in · ${run.usage.output_tokens} out</dd>` : ''}
     <dt>Agent version</dt><dd><code>${esc((run.agent?.commit || '').slice(0, 7))}</code> of ${esc(run.agent?.upstream || '')}</dd>
     <dt>Context sent</dt><dd>${esc((run.sent?.projectFields || []).map((k) => FIELD_LABELS[k] || k).join(', ') || 'none')}; company: ${esc((run.sent?.companyFields || []).join(', ') || 'name only')}</dd>
+    <dt>Files and notes sent</dt><dd>${run.sent?.sources?.length ? esc(run.sent.sources.filter((x) => x.sentChars).map((x) => x.name + (x.cut ? ' (cut)' : '')).join(', ') || 'none') : 'none'}</dd>
     <dt>Prior results sent</dt><dd>${run.sent?.priorRunIds?.length || 0}</dd>
     ${run.sentChars ? `<dt>Prompt size</dt><dd>${run.sentChars.routing.toLocaleString()} + ${run.sentChars.generation.toLocaleString()} characters</dd>` : ''}
   </dl></details>`;
@@ -808,7 +938,10 @@ function markdownToPdf(markdown, { title = '', footer = '' } = {}) {
     const pn = `Page ${i + 1} of ${N}`;
     p.push(`BT /F1 8 Tf 0.45 g ${(W - MR - pdfWidth(pn, 8)).toFixed(2)} ${MB - 30} Td ${pdfHex(pn)} Tj ET`);
   });
-  const objs = [];
+  return pdfDocument(pages, title, W, H);
+}
+function pdfDocument(pages, title, W = 595.28, H = 841.89) {
+  const N = pages.length; const objs = [];
   objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
   const font = (base) => `<< /Type /Font /Subtype /Type1 /BaseFont /${base} /Encoding /WinAnsiEncoding >>`;
   objs[3] = font('Helvetica'); objs[4] = font('Helvetica-Bold');
@@ -877,7 +1010,9 @@ async function savePlan() {
     return false;
   }
 }
+let ovTimer;
 function planEdited() {
+  clearTimeout(ovTimer); ovTimer = setTimeout(() => { if (!document.activeElement?.closest('#plan-overview')) rerenderOverview(); }, 400);
   if (S.plan.status === 'approved') { // any change after approval needs a new approval
     S.plan.status = 'draft'; S.plan.approvedAt = null;
     const st = $('#plan-status'); if (st) st.outerHTML = planStatusHtml();
@@ -915,11 +1050,12 @@ function viewPlan() {
     <p class="banner err" id="save-error" role="alert" hidden></p>
     ${newer ? `<div class="banner info">A newer analysis (${esc(fmtTime(latest.createdAt))}) has ${latest.result.proposed_actions.length} proposed actions. <button class="link-btn" type="button" data-plan-merge>Add its actions to this plan</button></div>` : ''}
     <div class="grid2"><div class="plan-main">
+      ${overviewHtml()}
       <section class="section"><h2>Decision</h2>
         <div class="field"><label for="pl-decision">What we are deciding to do</label><textarea id="pl-decision" data-pl="decision" rows="3">${esc(pl.decision)}</textarea>
         ${pl.sourceHeadline ? `<p class="help">Started from the analysis of ${esc(fmtTime(pl.sourceAt))}.</p>` : ''}</div>
       </section>
-      <section class="section"><h2>Actions <span class="opt">${pl.actions.length}</span></h2>
+      <section class="section"><h2>Edit actions <span class="opt">${pl.actions.length}</span></h2>
         <ol class="pa-list">${pl.actions.map((a, i) => `<li class="pa" data-i="${i}">
           <div class="pa-head"><span class="pa-n">${i + 1}</span>${a.depends_on ? `<span class="small">Depends on: ${esc(a.depends_on)}</span>` : ''}<button class="icon-btn" type="button" data-pa-del="${i}" aria-label="Remove action ${i + 1}">Remove</button></div>
           <div class="pa-grid">${PA_FIELDS.map((f) => `<div class="field pa-${f.key}"><label for="pa-${i}-${f.key}">${f.label}</label>${f.area
@@ -940,6 +1076,7 @@ function viewPlan() {
       <div class="card"><h3>Export</h3>
         <p class="small">Downloads what is on screen, including unsaved edits, marked ${pl.status === 'approved' ? 'Approved' : 'Draft'}.</p>
         <div class="export-btns" style="margin-top:10px">
+          <button class="btn ghost full" type="button" data-export="summary-pdf">One-page summary (PDF)</button>
           <button class="btn ghost full" type="button" data-export="plan-pdf">Plan (PDF)</button>
           <button class="btn ghost full" type="button" data-export="report-pdf">Full project report (PDF)</button>
           <details class="more"><summary class="small">Other formats</summary>
@@ -949,10 +1086,180 @@ function viewPlan() {
               <button class="link-btn" type="button" data-export="copy">Copy plan Markdown</button>
             </div></details>
         </div>
-        <p class="small" style="margin-top:10px"><strong>Plan</strong>: the decision, actions, approvals and open questions. <strong>Full report</strong> adds the context, the latest recommendation and its draft deliverable.</p>
+        <p class="small" style="margin-top:10px"><strong>Summary</strong>: one page with the numbers, checklist, blockers and timeline. <strong>Plan</strong>: the decision, actions, approvals and open questions. <strong>Full report</strong> adds the context, the latest recommendation and its draft deliverable.</p>
       </div>
       ${privacyCard()}
     </aside></div></div>`;
+}
+
+/* ---------- Plan overview: numbers, checklist, timeline ---------- */
+const DAY = 86400000;
+const todayStart = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+function parseDue(v) {
+  const t = (v || '').trim(); if (!t || tbd(t) === TBD) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(t);
+  const d = m ? new Date(+m[1], +m[2] - 1, +m[3]) : (/\d{4}/.test(t) ? new Date(t) : null);
+  return d && !isNaN(d) ? d : null;
+}
+const fmtDay = (d, withYear) => d.toLocaleDateString([], withYear ? { day: 'numeric', month: 'short', year: 'numeric' } : { day: 'numeric', month: 'short' });
+function planStats(pl) {
+  const t0 = todayStart();
+  const acts = pl.actions.filter((a) => (a.action || '').trim()).map((a, i) => {
+    const idx = pl.actions.indexOf(a); const date = parseDue(a.due);
+    return { ...a, n: idx + 1, idx, date, hasOwner: tbd(a.owner) !== TBD, overdue: !!date && date < t0 && !a.done };
+  });
+  const blocking = pl.openQuestions.map((q) => q.trim()).filter((q) => /^\[blocking\]/i.test(q)).map((q) => q.replace(/^\[blocking\]\s*/i, ''));
+  return { acts, n: acts.length, done: acts.filter((a) => a.done).length, owners: acts.filter((a) => a.hasOwner).length,
+    dated: acts.filter((a) => a.date).length, overdue: acts.filter((a) => a.overdue).length, blocking };
+}
+function kpiHtml(st) {
+  const tile = (label, v, of, note, tone = '') => `<div class="kpi ${tone}"><p class="kpi-label">${label}</p><p class="kpi-value">${v}<span>${of != null ? ` of ${of}` : ''}</span></p>${of ? `<div class="meter" aria-hidden="true"><span style="width:${Math.round(100 * v / of)}%"></span></div>` : ''}${note ? `<p class="kpi-note">${note}</p>` : ''}</div>`;
+  return `<div class="kpis">
+    ${tile('Done', st.done, st.n || 0, st.n ? '' : 'No actions yet')}
+    ${tile('Owners named', st.owners, st.n || 0, st.n - st.owners ? `${st.n - st.owners} TBD` : 'All named', st.n - st.owners ? 'warn' : '')}
+    ${tile('Dates set', st.dated, st.n || 0, st.overdue ? `<strong>${st.overdue} overdue</strong>` : st.n - st.dated ? `${st.n - st.dated} TBD` : 'All dated', st.overdue ? 'err' : st.n - st.dated ? 'warn' : '')}
+    ${tile('Blocking questions', st.blocking.length, null, st.blocking.length ? 'Answer before anything goes out' : 'None open', st.blocking.length ? 'err' : 'ok')}
+  </div>`;
+}
+function timelineSvg(st) {
+  const rows = st.acts.filter((a) => a.date).sort((a, b) => a.date - b.date);
+  const undated = st.acts.filter((a) => !a.date);
+  if (!rows.length) return `<p class="small">No dates set yet. Add due dates to the actions to see them on a timeline.${undated.length ? ` ${undated.length} action${undated.length === 1 ? ' has' : 's have'} no date.` : ''}</p>`;
+  const t0 = todayStart();
+  let lo = Math.min(t0, rows[0].date) - 3 * DAY, hi = Math.max(+rows[rows.length - 1].date, +t0 + 14 * DAY) + 3 * DAY;
+  const W = 760, L = 230, R = 20, top = 26, rh = 30, H = top + rows.length * rh + 14;
+  const x = (d) => L + (W - L - R) * (d - lo) / (hi - lo);
+  const span = (hi - lo) / DAY; const ticks = [];
+  if (span <= 60) { const d = new Date(lo); d.setDate(d.getDate() + ((8 - d.getDay()) % 7)); for (; d <= hi; d.setDate(d.getDate() + 7)) ticks.push(new Date(d)); }
+  else { const d = new Date(lo); d.setDate(1); d.setMonth(d.getMonth() + 1); const stepM = span > 400 ? 3 : 1; for (; d <= hi; d.setMonth(d.getMonth() + stepM)) ticks.push(new Date(d)); }
+  const multiYear = new Date(lo).getFullYear() !== new Date(hi).getFullYear();
+  const lab = (a) => { const s = `${a.n}. ${a.action}`; return s.length > 34 ? s.slice(0, 33) + '…' : s; };
+  const state = (a) => a.done ? 'done' : a.overdue ? 'overdue' : 'scheduled';
+  return `<div class="tl-wrap"><svg class="timeline" viewBox="0 0 ${W} ${H}" role="img" aria-label="Timeline of ${rows.length} dated actions">
+    ${ticks.map((d) => `<line x1="${x(d)}" x2="${x(d)}" y1="${top - 6}" y2="${H - 10}" class="tl-grid"/><text x="${x(d)}" y="${top - 12}" class="tl-tick" text-anchor="middle">${esc(span <= 60 ? fmtDay(d) : d.toLocaleDateString([], multiYear ? { month: 'short', year: '2-digit' } : { month: 'short' }))}</text>`).join('')}
+    <line x1="${x(t0)}" x2="${x(t0)}" y1="${top - 6}" y2="${H - 10}" class="tl-today"/><text x="${x(t0) + 4}" y="${H - 2}" class="tl-tick tl-today-l">Today</text>
+    ${rows.map((a, i) => { const y = top + i * rh + rh / 2; const cx = x(a.date); const s = state(a);
+      return `<g class="tl-row ${s}"><title>${esc(`${a.n}. ${a.action} · ${a.hasOwner ? a.owner : 'Owner TBD'} · due ${fmtDay(a.date, true)} · ${s}`)}</title>
+        <rect x="0" y="${y - rh / 2}" width="${W}" height="${rh}" class="tl-hit"/>
+        <text x="0" y="${y + 4}" class="tl-label">${esc(lab(a))}</text>
+        <line x1="${L}" x2="${cx}" y1="${y}" y2="${y}" class="tl-lead"/>
+        ${s === 'done' ? `<rect x="${cx - 6}" y="${y - 6}" width="12" height="12" rx="3" class="tl-mark"/><path d="M${cx - 3} ${y} l2.2 2.4 l4 -4.8" class="tl-check"/>` : s === 'overdue' ? `<path d="M${cx} ${y - 7} L${cx + 7} ${y} L${cx} ${y + 7} L${cx - 7} ${y} Z" class="tl-mark"/>` : `<circle cx="${cx}" cy="${y}" r="6" class="tl-mark"/>`}
+        <text x="${cx + (cx > W - 120 ? -10 : 10)}" y="${y + 4}" class="tl-date" text-anchor="${cx > W - 120 ? 'end' : 'start'}">${esc(fmtDay(a.date))}${a.hasOwner ? ` · ${esc(a.owner.length > 16 ? a.owner.slice(0, 15) + '…' : a.owner)}` : ''}</text></g>`; }).join('')}
+  </svg></div>
+  <p class="tl-legend small"><span class="lg scheduled"><i></i>Scheduled</span><span class="lg done"><i></i>Done</span><span class="lg overdue"><i></i>Overdue</span>${undated.length ? `<span>· ${undated.length} without a date: ${undated.map((a) => a.n).join(', ')}</span>` : ''}</p>`;
+}
+function overviewHtml() {
+  const st = planStats(S.plan);
+  return `<section class="section overview" id="plan-overview"><h2>Overview</h2>
+    ${kpiHtml(st)}
+    <h3 class="ov-h">Checklist</h3>
+    ${st.n ? `<ul class="checklist">${st.acts.map((a) => `<li class="${a.done ? 'is-done' : ''}">
+      <input type="checkbox" id="ck-${a.idx}" data-done="${a.idx}" ${a.done ? 'checked' : ''}>
+      <label for="ck-${a.idx}"><span class="ck-n">${a.n}.</span> ${esc(a.action)}</label>
+      <span class="ck-meta">${a.hasOwner ? esc(a.owner) : '<span class="pill warn">Owner TBD</span>'} · ${a.date ? `<span class="${a.overdue ? 'od' : ''}">${a.overdue ? '⚠ Overdue · ' : ''}${esc(fmtDay(a.date, true))}</span>` : '<span class="pill warn">Date TBD</span>'}</span>
+    </li>`).join('')}</ul>` : '<p class="small">No actions yet.</p>'}
+    ${st.blocking.length ? `<h3 class="ov-h">Answer first</h3><ul class="blockers">${st.blocking.map((q) => `<li><span class="pill err">Blocking</span> ${esc(q)}</li>`).join('')}</ul>` : ''}
+    <h3 class="ov-h">Timeline</h3>
+    ${timelineSvg(st)}
+  </section>`;
+}
+function rerenderOverview(focusId) {
+  const el = $('#plan-overview'); if (!el) return;
+  const t = document.createElement('div'); t.innerHTML = overviewHtml(); el.replaceWith(t.firstElementChild);
+  if (focusId) document.getElementById(focusId)?.focus();
+}
+document.addEventListener('change', (e) => {
+  const t = e.target; if (t.dataset?.done === undefined || !S.plan || S.view.step !== 'plan') return;
+  S.plan.actions[Number(t.dataset.done)].done = t.checked; // progress, not a plan change: approval stays
+  markDirty(); rerenderOverview(t.id);
+});
+
+/* One-page summary PDF: status, numbers, checklist, blockers, timeline. */
+function summaryPdf(pl, p, c) {
+  pl = cleanPlan(pl); const st = planStats(pl);
+  const W = 595.28, H = 841.89, M = 42, CW = W - 2 * M; const ops = []; let y = H - M;
+  const text = (s, x, yy, size, bold, gray = 0) => ops.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${gray} g ${x.toFixed(2)} ${yy.toFixed(2)} Td ${pdfHex(s)} Tj ET`);
+  const fillRgb = (r, g, b) => `${r} ${g} ${b} rg`; const strokeRgb = (r, g, b) => `${r} ${g} ${b} RG`;
+  const BLUE = [0.10, 0.36, 0.85], GREEN = [0.0, 0.44, 0.25], RED = [0.75, 0.12, 0.12], AMBER = [0.54, 0.35, 0.0];
+  const lines = (s, size, bold, maxW, max) => { const l = pdfWrap(s, size, bold, maxW); return l.length > max ? [...l.slice(0, max - 1), l[max - 1].replace(/\s*\S*$/, '') + ' …'] : l; };
+  // header
+  const status = pl.status === 'approved' ? 'APPROVED' : 'DRAFT';
+  text(c?.name || '', M, y - 10, 9, false, 0.4);
+  y -= 32; for (const l of lines(p.name, 18, true, CW - 90, 2)) { text(l, M, y, 18, true); y -= 22; }
+  ops.push(`${fillRgb(...(pl.status === 'approved' ? [0.89, 0.96, 0.92] : [1, 0.96, 0.84]))} ${(W - M - 78).toFixed(2)} ${(H - M - 40).toFixed(2)} 78 20 re f`);
+  text(status, W - M - 78 + (78 - pdfWidth(status, 9, true)) / 2, H - M - 33, 9, true, 0);
+  text(`One-page summary · ${fmtTime(nowIso())}`, M, y + 4, 8.5, false, 0.45); y -= 14;
+  // decision
+  text('DECISION', M, y, 8, true, 0.45); y -= 14;
+  for (const l of lines(pl.decision || TBD, 11, false, CW, 4)) { text(l, M, y, 11, false); y -= 15; }
+  y -= 8;
+  // KPI tiles
+  const tiles = [['Done', `${st.done}/${st.n}`], ['Owners named', `${st.owners}/${st.n}`], ['Dates set', `${st.dated}/${st.n}`], ['Blocking questions', `${st.blocking.length}`]];
+  const tw = (CW - 3 * 8) / 4;
+  tiles.forEach(([lab, v], i) => {
+    const x = M + i * (tw + 8);
+    ops.push(`0.96 g ${x.toFixed(2)} ${(y - 44).toFixed(2)} ${tw.toFixed(2)} 44 re f`);
+    text(lab, x + 8, y - 14, 8, false, 0.4); text(v, x + 8, y - 34, 16, true, 0);
+  });
+  y -= 60;
+  // checklist
+  text('CHECKLIST', M, y, 8, true, 0.45); y -= 6;
+  const colOwner = M + CW - 150, colDue = M + CW - 66;
+  const maxRows = 12; const shown = st.acts.slice(0, maxRows);
+  for (const a of shown) {
+    const ls = lines(`${a.n}. ${a.action}`, 9, false, colOwner - M - 26, 2);
+    const h = ls.length * 11.5 + 6; y -= h;
+    ops.push(`${strokeRgb(0.85, 0.85, 0.85)} 0.5 w ${M} ${y.toFixed(2)} m ${(M + CW).toFixed(2)} ${y.toFixed(2)} l S`);
+    const by = y + h - 13; // checkbox
+    ops.push(`0.4 G 0.8 w ${M + 2} ${by.toFixed(2)} 9 9 re S`);
+    if (a.done) ops.push(`${strokeRgb(...GREEN)} 1.4 w ${M + 3.5} ${(by + 4.5).toFixed(2)} m ${M + 6} ${(by + 2).toFixed(2)} l ${M + 10} ${(by + 7.5).toFixed(2)} l S`);
+    ls.forEach((l, k) => text(l, M + 18, y + h - 11.5 - k * 11.5, 9, false, a.done ? 0.5 : 0));
+    text(a.hasOwner ? (a.owner.length > 22 ? a.owner.slice(0, 21) + '…' : a.owner) : 'Owner TBD', colOwner, y + h - 11.5, 8.5, false, a.hasOwner ? 0 : 0.5);
+    const due = a.date ? fmtDay(a.date, true) : 'Date TBD';
+    if (a.overdue) ops.push(fillRgb(...RED));
+    ops.push(`BT /F${a.overdue ? 2 : 1} 8.5 Tf ${a.overdue ? fillRgb(...RED) : a.date ? '0 g' : '0.5 g'} ${colDue} ${(y + h - 11.5).toFixed(2)} Td ${pdfHex(due)} Tj ET`);
+  }
+  if (st.acts.length > maxRows) { y -= 13; text(`+ ${st.acts.length - maxRows} more actions in the full plan`, M + 18, y, 8.5, false, 0.45); }
+  if (!st.acts.length) { y -= 14; text('No actions yet.', M, y, 9, false, 0.45); }
+  y -= 20;
+  // blockers
+  if (st.blocking.length) {
+    text('ANSWER FIRST (BLOCKING)', M, y, 8, true, 0.45); y -= 4;
+    for (const q of st.blocking.slice(0, 4)) { for (const [k, l] of lines(q, 9, false, CW - 14, 2).entries()) { y -= 12; if (!k) ops.push(`${fillRgb(...RED)} ${M + 2} ${(y + 2).toFixed(2)} 4 4 re f`); text(l, M + 12, y, 9); } y -= 3; }
+    if (st.blocking.length > 4) { y -= 12; text(`+ ${st.blocking.length - 4} more`, M + 12, y, 8.5, false, 0.45); }
+    y -= 18;
+  }
+  // timeline
+  const rows = st.acts.filter((a) => a.date).sort((a, b) => a.date - b.date);
+  const room = y - (M + 26);
+  if (rows.length && room > 60) {
+    text('TIMELINE', M, y, 8, true, 0.45); y -= 22;
+    const rh = Math.max(9, Math.min(16, (room - 40) / rows.length)); const L = M + 24, R = M + CW - 70;
+    const t0 = todayStart(); const lo = Math.min(t0, rows[0].date) - 3 * DAY, hi = Math.max(+rows[rows.length - 1].date, +t0 + 14 * DAY) + 3 * DAY;
+    const x = (d) => L + (R - L) * (d - lo) / (hi - lo);
+    const bottom = y - rows.length * rh;
+    ops.push(`0.6 G 0.5 w ${L} ${(bottom - 4).toFixed(2)} m ${R} ${(bottom - 4).toFixed(2)} l S`);
+    text(fmtDay(new Date(lo + 3 * DAY)), L, bottom - 14, 7.5, false, 0.45);
+    const endL = fmtDay(new Date(hi - 3 * DAY)); text(endL, R - pdfWidth(endL, 7.5), bottom - 14, 7.5, false, 0.45);
+    ops.push(`[2 2] 0 d ${strokeRgb(...BLUE)} 0.7 w ${x(t0).toFixed(2)} ${(y + 6).toFixed(2)} m ${x(t0).toFixed(2)} ${(bottom - 4).toFixed(2)} l S [] 0 d`);
+    text('Today', x(t0) + 3, y + 2, 7, false, 0.35);
+    rows.slice(0, Math.floor(room / 9)).forEach((a, i) => {
+      const yy = y - i * rh - rh / 2; const cx = x(a.date);
+      text(String(a.n), M + 4, yy - 3, 8, true, 0.35);
+      ops.push(`0.85 G 0.5 w ${L} ${yy.toFixed(2)} m ${cx.toFixed(2)} ${yy.toFixed(2)} l S`);
+      const col = a.done ? GREEN : a.overdue ? RED : BLUE;
+      ops.push(`${fillRgb(...col)} ${(cx - 3.5).toFixed(2)} ${(yy - 3.5).toFixed(2)} 7 7 re f`);
+      text(fmtDay(a.date), cx + 6, yy - 3, 7.5, false, 0.3);
+    });
+    y = bottom - 26;
+    const lg = [['Scheduled', BLUE], ['Done', GREEN], ['Overdue', RED]]; let lx = M;
+    for (const [l, col] of lg) { ops.push(`${fillRgb(...col)} ${lx} ${(y + 1).toFixed(2)} 6 6 re f`); text(l, lx + 9, y, 7.5, false, 0.35); lx += 18 + pdfWidth(l, 7.5); }
+    const und = st.acts.length - rows.length; if (und) text(`${und} action${und === 1 ? '' : 's'} without a date`, lx + 6, y, 7.5, false, 0.35);
+  }
+  // footer
+  ops.push(`0.8 G 0.5 w ${M} ${M - 6} m ${W - M} ${M - 6} l S`);
+  text(`${c?.name || ''} · ${p.name} · Prepared in the GTM Strategist workspace. Nothing was sent, published or spent by the app.`.slice(0, 140), M, M - 18, 7, false, 0.45);
+  return pdfDocument([ops], `Summary: ${p.name}`, W, H);
 }
 
 /* Markdown export */
@@ -967,8 +1274,8 @@ function planMarkdown(pl, p, c) {
     '> Prepared in the GTM Strategist workspace. The app has not sent, published or spent anything. Owners and dates marked TBD are not confirmed.', '',
     '## Decision', '', pl.decision.trim() || TBD, '', '## Actions', ''];
   if (pl.actions.length) {
-    out.push('| # | Action | Asset | Owner | Due | Success measure | Depends on |', '|---|---|---|---|---|---|---|');
-    pl.actions.forEach((a, i) => out.push(`| ${i + 1} | ${mdCell(a.action)} | ${mdCell(a.asset)} | ${mdCell(a.owner)} | ${mdCell(a.due)} | ${mdCell(a.success_measure)} | ${mdCell(a.depends_on)} |`));
+    out.push('| # | Done | Action | Asset | Owner | Due | Success measure | Depends on |', '|---|---|---|---|---|---|---|---|');
+    pl.actions.forEach((a, i) => out.push(`| ${i + 1} | ${a.done ? 'Yes' : 'No'} | ${mdCell(a.action)} | ${mdCell(a.asset)} | ${mdCell(a.owner)} | ${mdCell(a.due)} | ${mdCell(a.success_measure)} | ${mdCell(a.depends_on)} |`));
   } else out.push('No actions yet.');
   const list = (h, a) => { out.push('', `## ${h}`, ''); if (a.length) a.forEach((v) => out.push(`- ${v}`)); else out.push('None listed.'); };
   list('Approvals required before anything goes out', pl.approvals);
@@ -1016,6 +1323,7 @@ async function exportPlan(kind) {
     'report-md': [`${base}-report.md`, reportMarkdown(S.plan, p, c)],
   };
   const footer = `${c?.name || ''} · ${p.name} · ${S.plan.status === 'approved' ? 'Approved' : 'DRAFT, not approved'}`;
+  if (kind === 'summary-pdf') files[kind] = [`${base}-summary.pdf`, summaryPdf(S.plan, p, c)];
   if (kind === 'plan-pdf') files[kind] = [`${base}-plan.pdf`, markdownToPdf(planMd, { title: `Plan: ${p.name}`, footer })];
   if (kind === 'report-pdf') files[kind] = [`${base}-report.pdf`, markdownToPdf(reportMarkdown(S.plan, p, c), { title: `GTM report: ${p.name}`, footer })];
   const [name, text] = files[kind];

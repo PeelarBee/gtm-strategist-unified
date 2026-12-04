@@ -16,7 +16,7 @@ const PORT = Number(process.env.PORT || 4317);
 const HOST = process.env.HOST || '127.0.0.1'; // private by default: loopback only
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'));
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const KINDS = { companies: 'company', projects: 'project', runs: 'run', plans: 'plan' };
+const KINDS = { companies: 'company', projects: 'project', runs: 'run', plans: 'plan', sources: 'source' };
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-opus-5-5';
 const VENDOR_DIR = path.join(ROOT, 'agent', 'vendor');
 const ID_RE = /^[a-z0-9]{8,32}$/;
@@ -81,6 +81,11 @@ async function api(req, res, parts) {
     }
     if (req.method === 'POST') return startRun(res, parts[1]);
   }
+  // GET /api/projects/:id/sources -> the project's files and notes
+  if (parts[0] === 'projects' && parts[2] === 'sources' && req.method === 'GET' && ID_RE.test(parts[1] || '')) {
+    const list = (await readAll('sources')).filter((x) => x.projectId === parts[1]).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return send(res, 200, list);
+  }
   if (parts[0] === 'runs' && parts[2] === 'cancel' && req.method === 'POST' && ID_RE.test(parts[1] || '')) {
     const ctl = active.get(parts[1]);
     if (ctl) ctl.abort();
@@ -103,6 +108,7 @@ async function api(req, res, parts) {
     const doc = await readBody(req);
     if (doc.id !== id || doc.kind !== KINDS[coll]) return send(res, 400, { error: 'id/kind mismatch' });
     if (coll === 'projects' && !ID_RE.test(doc.companyId || '')) return send(res, 400, { error: 'Missing companyId' });
+    if (coll === 'sources' && (!ID_RE.test(doc.projectId || '') || typeof doc.text !== 'string')) return send(res, 400, { error: 'Missing projectId or text' });
     await writeDoc(coll, id, doc);
     return send(res, 200, doc);
   }
@@ -114,7 +120,7 @@ async function api(req, res, parts) {
         if (p.companyId === id) { doomed.add(p.id); await fs.rm(fileFor('projects', p.id), { force: true }); }
       }
     }
-    for (const sub of ['runs', 'plans']) { // and every project's results and plan
+    for (const sub of ['runs', 'plans', 'sources']) { // and every project's results, plan, files and notes
       for (const r of await readAll(sub)) if (doomed.has(r.projectId)) await fs.rm(fileFor(sub, r.id), { force: true });
     }
     return send(res, 200, { deleted: id });
@@ -122,7 +128,15 @@ async function api(req, res, parts) {
   return send(res, 405, { error: 'Method not allowed' });
 }
 
+// pdf.js (Mozilla, pinned npm dependency) reads text from PDFs you add as context, in the browser.
+const PDFJS = { '/vendor/pdf.min.js': 'pdf.min.js', '/vendor/pdf.worker.min.js': 'pdf.worker.min.js' };
 async function serveStatic(req, res, urlPath) {
+  if (PDFJS[urlPath]) {
+    try {
+      const buf = await fs.readFile(path.join(ROOT, 'node_modules', 'pdfjs-dist', 'build', PDFJS[urlPath]));
+      res.writeHead(200, { 'content-type': TYPES['.js'], 'cache-control': 'max-age=86400' }); return res.end(buf);
+    } catch { res.writeHead(404); return res.end('Run npm install to enable PDF reading'); }
+  }
   const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
   const file = path.resolve(PUBLIC_DIR, rel);
   if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(403); return res.end(); }
@@ -198,7 +212,7 @@ async function startRun(res, projectId) {
     status: 'running', stage: 'routing', backend: 'server', model: MODEL,
     agent: { commit: AGENT.version.commit, upstream: AGENT.version.upstream },
     input: { projectName: project.name, context: project.context || {}, company: { name: company.name, offering: company.offering || '', notes: company.notes || '', website: company.website || '' } },
-    sent: Core.sendManifest(company, project, runs),
+    sent: Core.sendManifest(company, project, runs, (await readAll('sources')).filter((x) => x.projectId === projectId)),
   };
   await writeDoc('runs', run.id, run);
   send(res, 202, run);
@@ -207,7 +221,8 @@ async function startRun(res, projectId) {
   const t0 = Date.now();
   const save = (patch) => writeDoc('runs', run.id, Object.assign(run, patch));
   try {
-    const ctxMd = Core.contextMarkdown(company, project);
+    const sources = (await readAll('sources')).filter((x) => x.projectId === projectId);
+    const ctxMd = Core.contextMarkdown(company, project, sources);
     const priorMd = Core.priorOutputsMarkdown(runs);
     const r1 = await callModel(Core.routePrompt(AGENT.sources, ctxMd, priorMd), Core.ROUTE_SCHEMA, 'medium', ctl.signal);
     const route = Core.validateRoute(r1.data, AGENT.sources);

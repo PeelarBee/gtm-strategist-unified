@@ -270,3 +270,65 @@ input.is-tbd{border-style:dashed;color:var(--amber)}
 .copy-box{width:100%;font-family:ui-monospace,monospace;font-size:13px;margin-top:8px}
 .next-plan .btn{margin-top:10px}
 @media(max-width:600px){.pa-grid{grid-template-columns:minmax(0,1fr)}.pa{padding:12px}}
+
+/* ---------- Files and notes ---------- */
+.src-list{list-style:none;margin:12px 0 10px;padding:0;display:grid;gap:10px}
+.src{border:1.5px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel)}
+.src-top{display:flex;align-items:center;gap:10px}
+.src-name{overflow-wrap:anywhere}
+.src-top .icon-btn{margin-left:auto;width:auto;height:32px;padding:0 12px;font-size:14px;color:var(--muted);flex-shrink:0}
+.src-top .icon-btn:hover{color:var(--red);border-color:var(--red)}
+.src .small{margin-top:4px}
+.src-text{white-space:pre-wrap;font-size:13px;max-height:260px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:6px}
+.pill.note{background:var(--blue-soft);color:var(--blue)}
+.pill.file{background:var(--green-soft);color:var(--green)}
+.src-add{margin-top:14px;border:1.5px dashed var(--line);border-radius:12px;padding:4px 14px 14px}
+.file-btn{position:relative;cursor:pointer}
+.file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.file-btn:focus-within{outline:3px solid var(--blue);outline-offset:2px}
+
+/* ---------- Plan overview ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:12px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.kpi-label{font-size:13px;color:var(--muted);font-weight:600}
+.kpi-value{font-size:26px;font-weight:800;line-height:1.2;margin-top:2px}
+.kpi-value span{font-size:14px;font-weight:600;color:var(--muted)}
+.kpi .meter{margin-top:8px}
+.kpi-note{font-size:13px;color:var(--muted);margin-top:6px}
+.kpi.warn .kpi-note{color:var(--amber)}
+.kpi.err .kpi-note{color:var(--red)}
+.kpi.ok .kpi-note{color:var(--green)}
+.ov-h{margin:20px 0 8px;font-size:16px}
+.checklist{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.checklist li{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 14px;border-top:1px solid var(--line)}
+.checklist li:first-child{border-top:0}
+.checklist input{width:20px;height:20px;margin-top:2px;accent-color:var(--green);cursor:pointer}
+.checklist label{cursor:pointer}
+.checklist .ck-n{color:var(--muted);font-weight:700}
+.checklist .ck-meta{font-size:14px;color:var(--muted);white-space:nowrap;text-align:right}
+.checklist .is-done label{color:var(--muted);text-decoration:line-through}
+.checklist .od{color:var(--red);font-weight:700}
+.blockers{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.tl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--bg)}
+.timeline{width:100%;min-width:560px;height:auto;display:block;font-family:inherit}
+.tl-grid{stroke:var(--line);stroke-width:1}
+.tl-tick{fill:var(--muted);font-size:11px}
+.tl-today{stroke:var(--blue);stroke-width:1.5;stroke-dasharray:4 3}
+.tl-today-l{fill:var(--blue);font-weight:700}
+.tl-label{fill:var(--ink);font-size:12px}
+.tl-date{fill:var(--muted);font-size:11px}
+.tl-lead{stroke:var(--line);stroke-width:2}
+.tl-hit{fill:transparent}
+.tl-row:hover .tl-hit{fill:var(--blue-soft)}
+.tl-mark{stroke:var(--bg);stroke-width:2}
+.tl-row.scheduled .tl-mark{fill:var(--blue)}
+.tl-row.done .tl-mark{fill:var(--green)}
+.tl-row.overdue .tl-mark{fill:var(--red)}
+.tl-check{fill:none;stroke:var(--bg);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.tl-legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px}
+.tl-legend .lg{display:inline-flex;align-items:center;gap:6px}
+.tl-legend .lg i{width:10px;height:10px;border-radius:50%;display:inline-block}
+.tl-legend .scheduled i{background:var(--blue)}
+.tl-legend .done i{background:var(--green);border-radius:3px}
+.tl-legend .overdue i{background:var(--red);transform:rotate(45deg);border-radius:1px}
+@media(max-width:700px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.checklist li{grid-template-columns:auto minmax(0,1fr)}.checklist .ck-meta{grid-column:2;text-align:left;white-space:normal}}

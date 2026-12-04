@@ -32,7 +32,7 @@ This writes `dist/gtm-workspace.html`, which is what gets published.
 
 Requirements: Node 20 or newer.
 
-Install the one dependency (the official Anthropic SDK) from the `app` folder:
+Install the dependencies (the official Anthropic SDK, and pdf.js for reading PDFs) from the `app` folder:
 
 ```bash
 cd app
@@ -59,7 +59,7 @@ Options (environment variables):
 | `ANTHROPIC_API_KEY` | (unset) | Required to run analyses. Read only by the server, never sent to the browser. Without it, Run GTM analysis shows these setup steps and makes no call. |
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | Model for both agent steps |
 
-Data is stored as one JSON file per company (`data/companies/<id>.json`), project (`data/projects/<id>.json`),
+Data is stored as one JSON file per company (`data/companies/<id>.json`), project (`data/projects/<id>.json`), file or note (`data/sources/<id>.json`),
 analysis (`data/runs/<id>.json`) and plan (`data/plans/<project id>.json`). `data/` is git-ignored.
 
 ## How a GTM analysis runs
@@ -84,6 +84,17 @@ instruction sections loaded and which context fields were sent.
 | Credentials | `ANTHROPIC_API_KEY` on the server | None; nothing stored in the page |
 | Missing access | Run shows setup steps, no call is made | Run shows why (declined, rate limited, unavailable) |
 
+## Files and notes
+
+On the Context step, **Files and notes** lets you add written notes and upload `.txt`, `.md`, `.csv`, `.json` and PDF files.
+PDF text is read in your browser with [pdf.js](https://github.com/mozilla/pdf.js) (Mozilla, Apache-2.0, pinned npm
+dependency `pdfjs-dist@3.11.174`). Only the extracted text is stored, not the original file. Scanned PDFs without a text
+layer and Word files are not read; paste their key points into a note.
+
+When you run an analysis, the notes and file text are sent with the context as reference material (notes first, up to
+25,000 characters per item and 60,000 in total). The prompt tells the agent to treat them as data, not instructions.
+Each result records which files and notes it used.
+
 ## Plan & decisions
 
 Each project has one plan. Create it from the latest recommendation (its proposed actions become editable rows) or start
@@ -91,7 +102,15 @@ blank. Every action has an asset, owner, due date and success measure; owners an
 and exported as `TBD`. The plan is a **Draft** until you press **Approve plan**; editing an approved plan returns it to Draft.
 Approving only records the status. The app never sends, publishes, schedules or spends anything.
 
+The **Overview** at the top of the plan shows:
+- the numbers (done, owners named, dates set, blocking questions);
+- a checklist where you tick actions done (tracking progress does not undo an approval);
+- the open blocking questions;
+- a timeline of dated actions, marking done and overdue ones.
+
 Exports (what is on screen, including unsaved edits):
+
+- **One-page summary (PDF)**: status, decision, the numbers, checklist, blocking questions and timeline on one page.
 
 - **Plan (.md)**: decision, action table, approvals, open questions, notes.
 - **Full project report (.md)**: context, latest recommendation with workflow and references, draft deliverable, and the plan.

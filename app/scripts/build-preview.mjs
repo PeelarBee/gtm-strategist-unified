@@ -24,7 +24,12 @@ html = html.replace('</head>', '').replace('<body>', '');
 html = html.replace('<link rel="stylesheet" href="styles.css">', () => `<style>\n${pub('styles.css')}\n</style>`);
 html = html.replace('<script src="agent-core.js"></script>',
   () => `<script type="application/json" id="agent-sources">${agentJson}</script>\n${inlineJs('agent-core.js')}`);
-html = html.replace('<script src="app.js"></script>', () => inlineJs('app.js'));
+// pdf.js (pinned npm dependency, Apache-2.0) for reading PDFs added as context. Embedded as
+// inert text and only started when someone adds a PDF, so normal page loads stay light.
+const pdfjsDir = path.join(root, 'node_modules', 'pdfjs-dist', 'build');
+const inert = (id, f) => `<script type="text/plain" id="${id}">${fs.readFileSync(path.join(pdfjsDir, f), 'utf8').replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--')}</script>`;
+const pdfjs = `${inert('pdfjs-worker', 'pdf.worker.min.js')}\n${inert('pdfjs-lib', 'pdf.min.js')}`;
+html = html.replace('<script src="app.js"></script>', () => `${pdfjs}\n${inlineJs('app.js')}`);
 fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
 fs.writeFileSync(path.join(root, 'dist', 'gtm-workspace.html'), html.trim() + '\n');
 console.log(`Wrote dist/gtm-workspace.html (${html.length} bytes; agent ${version.commit.slice(0, 7)}, ${Object.keys(files).length} instruction files)`);
