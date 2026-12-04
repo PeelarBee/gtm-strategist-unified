@@ -155,4 +155,5 @@ app/
   agent/vendor/             pinned copy of the agent's instructions + VERSION.json
   scripts/vendor-agent.mjs  re-vendor the agent with hash checks
   scripts/build-preview.mjs bundle public/ into one page for the claude.ai preview
+  REBUILD.md                how the app is built and how to port it to another model
 ```
