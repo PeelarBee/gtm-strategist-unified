@@ -49,12 +49,12 @@ class ServerStore {
     const r = await fetch('api/status');
     if (!r.ok) throw new Error('The local server did not answer.');
     this.status = await r.json();
-    this.where = `JSON files on the machine running the server: ${this.status.storage.location}/companies, /projects and /runs (one file per company, per project and per analysis).`;
+    this.where = `JSON files on the machine running the server: ${this.status.storage.location}/companies, /projects, /runs and /plans (one file per company, project, analysis and plan).`;
   }
   async req(method, url, body) {
     const r = await fetch(url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
+    if (!r.ok) throw Object.assign(new Error(data.error || `Request failed (${r.status})`), { status: r.status });
     return data;
   }
   listAll() { return this.req('GET', 'api/workspace'); }
@@ -69,6 +69,19 @@ class ServerStore {
       : { ok: false, label: 'Not configured', help: 'Model access is not configured on this server. Stop the server and start it with your Anthropic API key in its environment:<br><code>ANTHROPIC_API_KEY=sk-ant-… npm start</code><br>Get a key at console.anthropic.com → API keys. The key stays on the server and is never sent to this page.' };
   }
   listRuns(projectId) { return this.req('GET', `api/projects/${projectId}/runs`); }
+  async getPlan(projectId) {
+    try { return await this.req('GET', `api/plans/${projectId}`); }
+    catch (e) { if (e.status === 404) return null; throw e; }
+  }
+  savePlan(plan) { return this.req('PUT', `api/plans/${plan.id}`, plan); }
+  deletePlan(projectId) { return this.req('DELETE', `api/plans/${projectId}`); }
+  async exportFile(filename, text) { // local server: an ordinary browser download
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    a.download = filename; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    return 'saved';
+  }
   // Starts a server-side run, then polls it until it finishes.
   async startRun(project, company, priorRuns, onUpdate, signal) {
     let run = await this.req('POST', `api/projects/${project.id}/runs`);
@@ -102,7 +115,7 @@ class ClaudeDbStore {
     this.sample = await window.claude.use('sample');
     this.db = db;
     this.col = db.collection(`data/users/${uid}`);
-    this.where = 'Your private area of this artifact\'s claude.ai database (data/users/<your id>). Nobody else who opens the link can read it, including editors. One record per company, per project and per analysis.';
+    this.where = 'Your private area of this artifact\'s claude.ai database (data/users/<your id>). Nobody else who opens the link can read it, including editors. One record per company, project, analysis and plan.';
   }
   async listAll() {
     const snap = await this.col.get();
@@ -129,6 +142,18 @@ class ClaudeDbStore {
     if (!this.sources) return { ok: false, label: 'Agent files missing', help: 'This copy of the page was built without the agent\'s instruction files. Rebuild it with <code>npm run build:preview</code>.' };
     if (!this.sample) return { ok: false, label: 'Unavailable here', help: 'Claude access is not available in this view. Open the preview at claude.ai while signed in. It runs on your own Claude account; no API key is needed or stored.' };
     return { ok: true, label: 'Claude on your claude.ai account (asks permission on first run)' };
+  }
+  async getPlan(projectId) { const s = await this.col.doc(`plan_${projectId}`).get(); return s.exists ? structuredClone(s.data()) : null; }
+  async savePlan(plan) { await this.col.doc(`plan_${plan.id}`).set(plan); return plan; }
+  async deletePlan(projectId) { await this.col.doc(`plan_${projectId}`).delete(); }
+  async exportFile(filename, text) { // claude.ai: the viewer confirms the download
+    const dl = await window.claude.use('downloads');
+    if (!dl) throw Object.assign(new Error('Downloads are not available in this view. Use Copy Markdown instead.'), { code: 'unavailable' });
+    try { await dl.save({ filename, data: text }); return 'saved'; }
+    catch (e) {
+      if (e?.code === 'declined') return 'declined';
+      throw Object.assign(new Error(e?.code === 'rate_limited' ? 'A download prompt is already open. Finish it, then try again.' : 'The download could not be offered here. Use Copy Markdown instead.'), { code: e?.code });
+    }
   }
   async listRuns(projectId) {
     const snap = await this.col.where('kind', '==', 'run').where('projectId', '==', projectId).get();
@@ -199,6 +224,7 @@ const S = {
   draft: null,           // working copy of the open record
   dirty: false, saving: false, lastError: null,
   runs: [], selectedRunId: null, live: new Map(), // projectId -> {run, ctl}
+  plan: null, planError: null, // the open project's plan (Screen 3)
 };
 const byName = (a, b) => (a.name || '').localeCompare(b.name || '');
 const companyOf = (id) => S.companies.find((c) => c.id === id);
@@ -222,6 +248,8 @@ async function go(view, { skipGuard = false } = {}) {
     catch { S.draft = structuredClone(projectOf(view.id)); }
     view.step = view.step || 'context';
     await loadRuns(view.id);
+    S.plan = null; S.planError = null;
+    try { S.plan = await S.store.getPlan(view.id); } catch (e) { S.planError = e.message || String(e); }
     const tag = `project-${view.id}${view.step === 'context' ? '' : '-' + view.step}`;
     lsSet('gtm:last', tag);
     setHash(tag);
@@ -250,6 +278,7 @@ function viewFromHash(h) {
 
 /* ---------- Saving ---------- */
 async function save() {
+  if (S.view.kind === 'project' && S.view.step === 'plan') return savePlan();
   if (!S.draft || S.saving) return false;
   S.saving = true; S.lastError = null; renderSaveState();
   const rec = structuredClone(S.draft);
@@ -293,6 +322,7 @@ function render() {
   if (v.kind === 'empty') main.innerHTML = viewEmpty();
   else if (v.kind === 'company') main.innerHTML = viewCompany();
   else if (v.kind === 'project' && v.step === 'recommendation') main.innerHTML = viewRecommendation();
+  else if (v.kind === 'project' && v.step === 'plan') main.innerHTML = viewPlan();
   else if (v.kind === 'project') main.innerHTML = viewProject();
   if (v.kind === 'project' && v.step === 'recommendation') {
     const live = S.live.get(v.id);
@@ -300,6 +330,9 @@ function render() {
       ? '<span class="save-state" role="status">Analysis running…</span><button class="btn primary" disabled>Running…</button>'
       : `<button class="btn primary" id="run-btn">${S.runs.length ? 'Rerun GTM analysis' : 'Run GTM analysis'}</button>`;
     $('#run-btn')?.addEventListener('click', runAnalysis);
+  } else if (v.kind === 'project' && v.step === 'plan') {
+    $('#top-actions').innerHTML = S.plan ? '<span class="save-state" id="save-state" role="status"></span><button class="btn primary" id="save-btn">Save plan</button>' : '';
+    $('#save-btn')?.addEventListener('click', save);
   } else {
     $('#top-actions').innerHTML = S.draft ? '<span class="save-state" id="save-state" role="status"></span><button class="btn primary" id="save-btn">Save</button>' : '';
     $('#save-btn')?.addEventListener('click', save);
@@ -338,7 +371,7 @@ function renderCrumbs() {
 const STEPS = [
   { key: 'context', label: 'Context' },
   { key: 'recommendation', label: 'Recommendation' },
-  { key: 'plan', label: 'Plan & decisions', soon: true },
+  { key: 'plan', label: 'Plan & decisions' },
 ];
 function renderRoute() {
   const v = S.view, el = $('#route');
@@ -348,12 +381,15 @@ function renderRoute() {
 
 function renderSaveState() {
   const el = $('#save-state'); const btn = $('#save-btn'); const err = $('#save-error');
-  if (btn) { btn.disabled = S.saving || !S.dirty; btn.textContent = S.saving ? 'Saving…' : 'Save'; }
+  const onPlan = S.view.kind === 'project' && S.view.step === 'plan';
+  if (btn) { btn.disabled = S.saving || !S.dirty; btn.textContent = S.saving ? 'Saving…' : onPlan ? 'Save plan' : 'Save'; }
   if (err) { err.hidden = !S.lastError; err.textContent = S.lastError || ''; }
   if (!el) return;
   if (S.saving) { el.className = 'save-state'; el.textContent = 'Saving…'; }
   else if (S.lastError) { el.className = 'save-state err'; el.textContent = 'Not saved'; }
   else if (S.dirty) { el.className = 'save-state dirty'; el.textContent = 'Unsaved changes'; }
+  else if (onPlan && S.plan?.savedAt) { el.className = 'save-state ok'; el.textContent = `Saved ${fmtTime(S.plan.savedAt)}`; }
+  else if (onPlan) { el.className = 'save-state dirty'; el.textContent = 'Not saved yet'; }
   else if (S.draft?.updatedAt) { el.className = 'save-state ok'; el.textContent = `Saved ${fmtTime(S.draft.updatedAt)}`; }
   else el.textContent = '';
 }
@@ -520,7 +556,7 @@ function changedSince(run) {
 }
 
 /* Minimal, escape-first Markdown renderer for agent output. */
-function md(text) {
+function md(text, shift = 2) {
   const inline = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
   const lines = String(text || '').replace(/\r/g, '').split('\n');
   let html = '', list = null, para = [], i = 0;
@@ -538,7 +574,7 @@ function md(text) {
       continue;
     }
     const h = /^(#{1,6})\s+(.*)$/.exec(l);
-    if (h) { flushP(); flushL(); const lv = Math.min(6, h[1].length + 2); html += `<h${lv}>${inline(h[2])}</h${lv}>`; i++; continue; }
+    if (h) { flushP(); flushL(); const lv = Math.min(6, h[1].length + shift); html += `<h${lv}>${inline(h[2])}</h${lv}>`; i++; continue; }
     const li = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(l);
     if (li) { flushP(); const want = li[1] ? 'ol' : 'ul'; if (list !== want) { flushL(); html += `<${want}>`; list = want; } html += `<li>${inline(li[2])}</li>`; i++; continue; }
     if (/^\s*>\s?/.test(l)) { flushP(); flushL(); html += `<blockquote>${inline(l.replace(/^\s*>\s?/, ''))}</blockquote>`; i++; continue; }
@@ -643,6 +679,9 @@ function resultView(run) {
   <section class="rec-sec"><h3>Draft deliverable: ${esc(x.deliverable.title || 'Draft')}</h3><p class="small">Suggested filename <code>${esc(x.deliverable.filename)}</code> · Draft, not approved</p>
     <details class="more deliverable"><summary>Show draft</summary><div class="prose">${md(x.deliverable.markdown)}</div></details></section>
 
+  <section class="rec-sec next-plan"><h3>Turn this into a plan</h3><p class="small">${x.proposed_actions.length} proposed action${x.proposed_actions.length === 1 ? '' : 's'}. On the next step you edit owners, dates and success measures, then approve. Nothing is sent or published.</p>
+    <button class="btn ghost" type="button" data-step-go="plan">Next: Plan &amp; decisions →</button></section>
+
   <details class="more run-details"><summary>Run details</summary><dl class="kv wide">
     <dt>Run</dt><dd>${esc(fmtTime(run.createdAt))} · ${Math.round((run.durationMs || 0) / 1000)}s</dd>
     <dt>Model</dt><dd>${esc(run.model)}${run.servedBy ? ` (served by ${esc([...new Set(run.servedBy)].join(', '))})` : ''}</dd>
@@ -653,6 +692,253 @@ function resultView(run) {
     ${run.sentChars ? `<dt>Prompt size</dt><dd>${run.sentChars.routing.toLocaleString()} + ${run.sentChars.generation.toLocaleString()} characters</dd>` : ''}
   </dl></details>`;
 }
+
+/* ---------- Screen 3: Plan & decisions ---------- */
+// One plan per project (record id = project id). It starts as a Draft seeded
+// from an analysis; you edit it, save it and approve it. Approving only changes
+// its status here: the app never sends, publishes, schedules or spends.
+const TBD = 'TBD';
+const tbd = (v) => { const t = (v ?? '').toString().trim(); return !t || /^(tbd|unknown|n\/a|none|tba)$/i.test(t) ? TBD : t; };
+const PA_FIELDS = [
+  { key: 'action', label: 'Action', area: true },
+  { key: 'asset', label: 'Asset' },
+  { key: 'owner', label: 'Owner', ph: TBD },
+  { key: 'due', label: 'Due', ph: 'TBD or a date' },
+  { key: 'success_measure', label: 'Success measure', area: true },
+];
+const latestDoneRun = () => S.runs.find((r) => r.status === 'done');
+const actionFromProposal = (a) => ({
+  id: newId(), action: (a.action || '').trim(), asset: (a.asset || '').trim(), owner: tbd(a.owner), due: tbd(a.due),
+  success_measure: (a.success_measure || '').trim(), depends_on: /^(none|n\/a)?$/i.test((a.depends_on || '').trim()) ? '' : a.depends_on.trim(),
+});
+function newPlan(run) {
+  const p = projectOf(S.view.id) || S.draft; const x = run?.result;
+  return {
+    kind: 'plan', id: p.id, projectId: p.id, companyId: p.companyId, status: 'draft', approvedAt: null,
+    decision: x ? x.headline : '', sourceRunId: run?.id || null, sourceHeadline: x?.headline || '', sourceAt: run?.createdAt || null,
+    actions: x ? x.proposed_actions.map(actionFromProposal) : [{ id: newId(), action: '', asset: '', owner: TBD, due: TBD, success_measure: '', depends_on: '' }],
+    approvals: x ? x.approvals_required.slice() : [],
+    openQuestions: x ? x.to_confirm.map((q) => (q.blocking ? '[Blocking] ' : '') + q.question) : [],
+    notes: '', createdAt: nowIso(), savedAt: null,
+  };
+}
+function cleanPlan(pl) { // TBD wherever an owner or date was not confirmed
+  const lines = (a) => a.map((v) => v.trim()).filter(Boolean);
+  return { ...pl, actions: pl.actions.filter((a) => a.action.trim() || a.asset.trim() || a.success_measure.trim()).map((a) => ({ ...a, owner: tbd(a.owner), due: tbd(a.due) })), approvals: lines(pl.approvals), openQuestions: lines(pl.openQuestions) };
+}
+async function savePlan() {
+  if (!S.plan || S.saving) return false;
+  S.saving = true; S.lastError = null; renderSaveState();
+  const rec = { ...cleanPlan(S.plan), savedAt: nowIso() };
+  try {
+    await S.store.savePlan(rec);
+    S.plan = rec; S.dirty = false; S.saving = false;
+    render(); toast('Plan saved');
+    return true;
+  } catch (e) {
+    S.saving = false; S.lastError = `Not saved: ${e.message || e}. Your edits are still on screen. Try again.`;
+    renderSaveState(); const el = $('#save-error'); if (el) { el.hidden = false; el.textContent = S.lastError; }
+    return false;
+  }
+}
+function planEdited() {
+  if (S.plan.status === 'approved') { // any change after approval needs a new approval
+    S.plan.status = 'draft'; S.plan.approvedAt = null;
+    const st = $('#plan-status'); if (st) st.outerHTML = planStatusHtml();
+    toast('Edited: back to Draft until you approve again');
+  }
+  markDirty();
+}
+function planStatusHtml() {
+  const pl = S.plan; const ok = pl.status === 'approved';
+  return `<div class="card plan-status ${ok ? 'approved' : ''}" id="plan-status">
+    <p><span class="pill ${ok ? 'done' : 'draft'}">${ok ? 'Approved' : 'Draft'}</span></p>
+    <p class="small" style="margin-top:8px">${ok ? `Approved ${esc(fmtTime(pl.approvedAt))}. Editing it returns it to Draft.` : 'Not approved. Review owners, dates and measures, save, then approve.'}</p>
+    <div class="actions" style="margin-top:12px">
+      ${ok ? '<button class="btn ghost" type="button" data-plan-unapprove>Return to draft</button>' : '<button class="btn ghost" type="button" data-plan-approve>Approve plan…</button>'}
+    </div>
+    <p class="small" style="margin-top:10px">Approval is recorded here only. The app does not send, publish, schedule or spend anything.</p>
+  </div>`;
+}
+function viewPlan() {
+  const p = projectOf(S.view.id) || S.draft; const pl = S.plan; const latest = latestDoneRun();
+  if (S.planError) return `<div class="wrap"><div class="banner err" role="alert">Could not load this project's plan: ${esc(S.planError)}</div><button class="btn primary" data-step-go="plan">Try again</button></div>`;
+  if (!pl) {
+    return `<div class="wrap"><div class="page-head"><div><h1>Plan &amp; decisions</h1><p class="lede">Turn the recommendation into actions with owners, dates and success measures. It stays a draft until you approve it.</p></div></div>
+      <section class="card big">${latest
+        ? `<h2>Start from the latest recommendation</h2><p class="muted" style="margin-top:8px">“${esc(latest.result.headline)}”</p>
+           <p class="small" style="margin-top:8px">${latest.result.proposed_actions.length} proposed actions from the analysis of ${esc(fmtTime(latest.createdAt))}. Owners and dates you have not confirmed are set to TBD.</p>
+           <div class="actions" style="margin-top:16px"><button class="btn primary" data-plan-create="run">Create plan from recommendation</button><button class="btn ghost" data-plan-create="blank">Start a blank plan</button></div>`
+        : `<h2>No recommendation yet</h2><p class="muted" style="margin-top:8px">Run the GTM analysis first and the plan starts from its proposed actions. You can also start a blank plan.</p>
+           <div class="actions" style="margin-top:16px"><button class="btn primary" data-step-go="recommendation">Go to Recommendation</button><button class="btn ghost" data-plan-create="blank">Start a blank plan</button></div>`}
+      </section></div>`;
+  }
+  const newer = latest && latest.id !== pl.sourceRunId;
+  return `<div class="wrap">
+    <div class="page-head"><div><h1>Plan &amp; decisions</h1><p class="lede">Edit the actions, then save. Owners and dates stay TBD until you confirm them.</p></div></div>
+    <p class="banner err" id="save-error" role="alert" hidden></p>
+    ${newer ? `<div class="banner info">A newer analysis (${esc(fmtTime(latest.createdAt))}) has ${latest.result.proposed_actions.length} proposed actions. <button class="link-btn" type="button" data-plan-merge>Add its actions to this plan</button></div>` : ''}
+    <div class="grid2"><div class="plan-main">
+      <section class="section"><h2>Decision</h2>
+        <div class="field"><label for="pl-decision">What we are deciding to do</label><textarea id="pl-decision" data-pl="decision" rows="3">${esc(pl.decision)}</textarea>
+        ${pl.sourceHeadline ? `<p class="help">Started from the analysis of ${esc(fmtTime(pl.sourceAt))}.</p>` : ''}</div>
+      </section>
+      <section class="section"><h2>Actions <span class="opt">${pl.actions.length}</span></h2>
+        <ol class="pa-list">${pl.actions.map((a, i) => `<li class="pa" data-i="${i}">
+          <div class="pa-head"><span class="pa-n">${i + 1}</span>${a.depends_on ? `<span class="small">Depends on: ${esc(a.depends_on)}</span>` : ''}<button class="icon-btn" type="button" data-pa-del="${i}" aria-label="Remove action ${i + 1}">Remove</button></div>
+          <div class="pa-grid">${PA_FIELDS.map((f) => `<div class="field pa-${f.key}"><label for="pa-${i}-${f.key}">${f.label}</label>${f.area
+            ? `<textarea id="pa-${i}-${f.key}" data-pa="${i}" data-k="${f.key}" rows="2">${esc(a[f.key])}</textarea>`
+            : `<input type="text" id="pa-${i}-${f.key}" data-pa="${i}" data-k="${f.key}" value="${esc(a[f.key])}" placeholder="${esc(f.ph || '')}" class="${(f.key === 'owner' || f.key === 'due') && tbd(a[f.key]) === TBD ? 'is-tbd' : ''}">`}</div>`).join('')}</div>
+        </li>`).join('')}</ol>
+        <button class="btn ghost" type="button" data-pa-add>+ Add action</button>
+      </section>
+      <section class="section"><h2>Before anything goes out</h2>
+        <div class="field"><label for="pl-approvals">Approvals required</label><p class="help">One per line. Nothing leaves this workspace from the app.</p><textarea id="pl-approvals" data-pl="approvals" rows="4">${esc(pl.approvals.join('\n'))}</textarea></div>
+        <div class="field"><label for="pl-questions">Open questions to confirm</label><p class="help">One per line.</p><textarea id="pl-questions" data-pl="openQuestions" rows="5">${esc(pl.openQuestions.join('\n'))}</textarea></div>
+        <div class="field"><label for="pl-notes">Notes</label><textarea id="pl-notes" data-pl="notes" rows="3">${esc(pl.notes)}</textarea></div>
+      </section>
+      <div class="danger-zone"><p>Remove this plan. The project and its analyses stay.</p><button class="btn danger-ghost" type="button" data-plan-delete>Delete plan</button></div>
+    </div>
+    <aside class="rail">
+      ${planStatusHtml()}
+      <div class="card"><h3>Export</h3>
+        <p class="small">Downloads what is on screen, including unsaved edits, marked ${pl.status === 'approved' ? 'Approved' : 'Draft'}.</p>
+        <div class="export-btns" style="margin-top:10px">
+          <button class="btn ghost full" type="button" data-export="plan-md">Plan (.md)</button>
+          <button class="btn ghost full" type="button" data-export="report-md">Full project report (.md)</button>
+          <button class="btn ghost full" type="button" data-export="report-html">Full report, printable (.html → PDF)</button>
+          <button class="link-btn" type="button" data-export="copy">Copy plan Markdown</button>
+        </div>
+        <p class="small" style="margin-top:10px">The full report adds the context, the latest recommendation and its draft deliverable. Open the .html file and use Print → Save as PDF.</p>
+      </div>
+      ${privacyCard()}
+    </aside></div></div>`;
+}
+
+/* Markdown export */
+const mdCell = (v) => String(v ?? '').replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
+const slug = (v) => String(v || 'project').toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, '').trim().replace(/[\s_]+/g, '-').slice(0, 60) || 'project';
+function planMarkdown(pl, p, c) {
+  pl = cleanPlan(pl);
+  const status = pl.status === 'approved' ? `Approved (${fmtTime(pl.approvedAt)})` : 'DRAFT, not approved';
+  const out = [`# Plan: ${p.name}`, '', `- **Company:** ${c?.name || ''}`, `- **Status:** ${status}`,
+    pl.sourceHeadline ? `- **Based on:** analysis of ${fmtTime(pl.sourceAt)}` : '- **Based on:** written by hand',
+    `- **Exported:** ${fmtTime(nowIso())}`, '',
+    '> Prepared in the GTM Strategist workspace. The app has not sent, published or spent anything. Owners and dates marked TBD are not confirmed.', '',
+    '## Decision', '', pl.decision.trim() || TBD, '', '## Actions', ''];
+  if (pl.actions.length) {
+    out.push('| # | Action | Asset | Owner | Due | Success measure | Depends on |', '|---|---|---|---|---|---|---|');
+    pl.actions.forEach((a, i) => out.push(`| ${i + 1} | ${mdCell(a.action)} | ${mdCell(a.asset)} | ${mdCell(a.owner)} | ${mdCell(a.due)} | ${mdCell(a.success_measure)} | ${mdCell(a.depends_on)} |`));
+  } else out.push('No actions yet.');
+  const list = (h, a) => { out.push('', `## ${h}`, ''); if (a.length) a.forEach((v) => out.push(`- ${v}`)); else out.push('None listed.'); };
+  list('Approvals required before anything goes out', pl.approvals);
+  list('Open questions to confirm', pl.openQuestions);
+  if (pl.notes.trim()) out.push('', '## Notes', '', pl.notes.trim());
+  return out.join('\n') + '\n';
+}
+const demote = (m, by) => String(m || '').replace(/^(#{1,6})(\s)/gm, (_, h, s) => '#'.repeat(Math.min(6, h.length + by)) + s);
+function reportMarkdown(pl, p, c) {
+  const run = latestDoneRun(); const ctx = p.context || {};
+  const out = [`# GTM project report: ${p.name}`, '', `- **Company:** ${c?.name || ''}`, `- **Exported:** ${fmtTime(nowIso())}`, '', '## 1. Context', ''];
+  const co = [['What the company does', c?.offering], ['Company website', c?.website], ['Shared company context', c?.notes]].filter(([, v]) => ctxVal(v));
+  const fields = [...CORE, ...MORE_SHORT, ...MORE].filter((f) => ctxVal(ctx[f.key]));
+  if (!fields.length && !co.length) out.push('No context saved.');
+  for (const f of fields) out.push(`**${FIELD_LABELS[f.key]}**`, '', ctx[f.key].trim(), '');
+  for (const [k, v] of co) out.push(`**${k}**`, '', v.trim(), '');
+  out.push('## 2. Recommendation', '');
+  if (run) {
+    const x = run.result; const w = x.workflow_used;
+    out.push(`*Analysis of ${fmtTime(run.createdAt)} · ${run.model} · agent ${(run.agent?.commit || '').slice(0, 7)}*`, '', `### ${x.headline}`, '', demote(x.recommendation, 3), '',
+      '### Why', '', ...x.why.map((v) => `- ${v}`), '');
+    if (x.alternatives.length) out.push('### Alternatives considered', '', ...x.alternatives.map((a) => `- **${a.option}**: ${a.why_not_now}`), '');
+    out.push('### Workflow and references used', '', `- Mode: ${(w.mode || '').replace(/_/g, ' ')}`, `- Workflow: Phase ${w.phase}, ${w.phase_name}`,
+      ...w.tasks.map((t) => `- Task ${t.number}${t.name ? `: ${t.name}` : ''}`), ...x.references_used.map((r) => `- Reference: ${r.file}${r.section ? ` · ${r.section}` : ''}`), '');
+    if (x.to_confirm.length) out.push('### Still needs confirmation', '', ...x.to_confirm.map((q) => `- ${q.blocking ? '**[Blocking]** ' : ''}${q.question} (${q.why_it_matters})`), '');
+    if (x.confirmed_facts.length) out.push('### Confirmed facts', '', ...x.confirmed_facts.map((v) => `- ${v}`), '');
+    if (x.assumptions.length) out.push('### Assumptions', '', ...x.assumptions.map((v) => `- ${v}`), '');
+    if (x.risks.length) out.push('### Risks', '', ...x.risks.map((v) => `- ${v}`), '');
+    out.push(`## 3. Draft deliverable: ${x.deliverable.title || 'Draft'}`, '', '*Draft, not approved.*', '', demote(x.deliverable.markdown, 2), '');
+  } else out.push('No analysis yet.', '');
+  out.push(demote(planMarkdown(pl, p, c).replace(/^# Plan: .*\n/, '## 4. Plan\n'), 1).replace(/^### 4\. Plan/m, '## 4. Plan'));
+  return out.join('\n');
+}
+function reportHtml(markdown, title) {
+  const css = `body{font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;color:#1a1a1a;max-width:860px;margin:32px auto;padding:0 20px}
+h1{font-size:26px}h2{font-size:20px;margin-top:28px;border-bottom:1px solid #ddd;padding-bottom:4px}h3{font-size:17px}h4,h5,h6{font-size:15px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0}th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top}th{background:#f3f3f3}
+blockquote{margin:12px 0;padding:8px 12px;border-left:3px solid #999;background:#f7f7f7}code{font-size:.9em}pre{white-space:pre-wrap}
+@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${css}</style></head><body>${md(markdown, 0)}</body></html>\n`;
+}
+async function exportPlan(kind) {
+  const p = projectOf(S.view.id) || S.draft; const c = companyOf(p.companyId);
+  const base = `${slug(p.name)}-${S.plan.status === 'approved' ? 'approved' : 'draft'}`;
+  const planMd = planMarkdown(S.plan, p, c);
+  if (kind === 'copy') {
+    try { await navigator.clipboard.writeText(planMd); toast('Plan Markdown copied'); }
+    catch { await ask({ title: 'Copy the plan', body: `<p class="small">Select the text and copy it.</p><textarea class="copy-box" readonly rows="14">${esc(planMd)}</textarea>`, buttons: [{ v: 'ok', label: 'Done', cls: 'primary' }] }); }
+    return;
+  }
+  const files = {
+    'plan-md': [`${base}-plan.md`, planMd],
+    'report-md': [`${base}-report.md`, reportMarkdown(S.plan, p, c)],
+    'report-html': [`${base}-report.html`, reportHtml(reportMarkdown(S.plan, p, c), `GTM report: ${p.name}`)],
+  };
+  const [name, text] = files[kind];
+  try {
+    const r = await S.store.exportFile(name, text);
+    toast(r === 'declined' ? 'Download cancelled' : `Downloaded ${name}`);
+  } catch (e) { toast(e.message || 'Download failed'); }
+}
+
+async function planAction(t) {
+  const i = (k) => Number(t.dataset[k]);
+  if (t.dataset.planCreate) {
+    S.plan = newPlan(t.dataset.planCreate === 'run' ? latestDoneRun() : null);
+    S.dirty = true; render(); toast('Plan created as Draft. Save to keep it.');
+    $('#pl-decision')?.focus();
+  } else if (t.hasAttribute('data-pa-add')) {
+    S.plan.actions.push({ id: newId(), action: '', asset: '', owner: TBD, due: TBD, success_measure: '', depends_on: '' });
+    planEdited(); render(); $(`#pa-${S.plan.actions.length - 1}-action`)?.focus();
+  } else if (t.dataset.paDel !== undefined) {
+    S.plan.actions.splice(i('paDel'), 1); planEdited(); render();
+    $('[data-pa-add]')?.focus();
+  } else if (t.hasAttribute('data-plan-merge')) {
+    const run = latestDoneRun(); const have = new Set(S.plan.actions.map((a) => a.action.trim().toLowerCase()));
+    const add = run.result.proposed_actions.map(actionFromProposal).filter((a) => !have.has(a.action.toLowerCase()));
+    S.plan.actions.push(...add); S.plan.sourceRunId = run.id; S.plan.sourceAt = run.createdAt; S.plan.sourceHeadline = run.result.headline;
+    planEdited(); render(); toast(`${add.length} action${add.length === 1 ? '' : 's'} added. Save to keep them.`);
+  } else if (t.hasAttribute('data-plan-approve')) {
+    const tbdCount = cleanPlan(S.plan).actions.filter((a) => a.owner === TBD || a.due === TBD).length;
+    const v = await ask({ title: 'Approve this plan?', body: `<p>This marks the plan as approved in this workspace and saves it.</p>${tbdCount ? `<p><strong>${tbdCount} action${tbdCount === 1 ? ' still has' : 's still have'} TBD owner or date.</strong></p>` : ''}<p class="small">Approving does not send, publish, schedule or spend anything.</p>`, buttons: [{ v: 'no', label: 'Cancel', cls: 'ghost' }, { v: 'yes', label: 'Approve and save', cls: 'primary' }] });
+    if (v !== 'yes') return;
+    const prev = { status: S.plan.status, approvedAt: S.plan.approvedAt };
+    S.plan.status = 'approved'; S.plan.approvedAt = nowIso();
+    if (!(await savePlan())) Object.assign(S.plan, prev);
+  } else if (t.hasAttribute('data-plan-unapprove')) {
+    S.plan.status = 'draft'; S.plan.approvedAt = null; await savePlan();
+  } else if (t.hasAttribute('data-plan-delete')) {
+    const v = await ask({ title: 'Delete this plan?', body: '<p>The plan is removed permanently. The project, its context and its analyses stay.</p>', buttons: [{ v: 'no', label: 'Cancel', cls: 'ghost' }, { v: 'yes', label: 'Delete plan', cls: 'danger' }] });
+    if (v !== 'yes') return;
+    try { await S.store.deletePlan(S.view.id); S.plan = null; S.dirty = false; render(); toast('Plan deleted'); }
+    catch (e) { toast(`Delete failed: ${e.message}`); }
+  } else if (t.dataset.export) exportPlan(t.dataset.export);
+}
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-plan-create],[data-pa-add],[data-pa-del],[data-plan-merge],[data-plan-approve],[data-plan-unapprove],[data-plan-delete],[data-export]');
+  if (t && S.view.kind === 'project' && S.view.step === 'plan') planAction(t);
+});
+document.addEventListener('input', (e) => {
+  const t = e.target; if (!S.plan || S.view.step !== 'plan' || !t.closest('#main')) return;
+  if (t.dataset.pa !== undefined) {
+    S.plan.actions[Number(t.dataset.pa)][t.dataset.k] = t.value;
+    if (t.dataset.k === 'owner' || t.dataset.k === 'due') t.classList.toggle('is-tbd', tbd(t.value) === TBD);
+    planEdited();
+  } else if (t.dataset.pl) {
+    S.plan[t.dataset.pl] = ['approvals', 'openQuestions'].includes(t.dataset.pl) ? t.value.split('\n') : t.value;
+    planEdited();
+  }
+});
 
 setInterval(() => { const el = document.getElementById('elapsed'); if (el) el.textContent = `${Math.max(0, Math.round((Date.now() - Date.parse(el.dataset.since)) / 1000))}s`; }, 1000);
 document.addEventListener('click', async (e) => {

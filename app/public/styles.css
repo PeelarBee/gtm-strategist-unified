@@ -249,3 +249,24 @@ details.more>summary .opt{margin-left:6px}
 .spinner{width:16px;height:16px;border:3px solid var(--blue-soft);border-top-color:var(--blue);border-radius:50%;display:inline-block;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media(max-width:700px){.rec-sec.two{grid-template-columns:minmax(0,1fr)}}
+
+/* ---------- Screen 3: Plan & decisions ---------- */
+.pill.draft{background:var(--amber-soft);color:var(--amber)}
+.plan-status.approved{border-color:var(--green);background:var(--green-soft)}
+.pa-list{list-style:none;margin:12px 0 16px;padding:0;display:grid;gap:14px}
+.pa{border:1.5px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--panel)}
+.pa-head{display:flex;align-items:center;gap:10px}
+.pa-head .icon-btn{margin-left:auto;width:auto;height:34px;padding:0 12px;font-size:14px;color:var(--muted)}
+.pa-head .icon-btn:hover{color:var(--red);border-color:var(--red)}
+.pa-n{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--blue-soft);font-weight:700;font-size:14px}
+.pa-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 14px}
+.pa-grid .field{margin-top:10px}
+.pa-grid .field label{font-size:14px}
+.pa-action,.pa-success_measure{grid-column:1/-1}
+.pa-grid textarea{min-height:60px}
+input.is-tbd{border-style:dashed;color:var(--amber)}
+.export-btns{display:grid;gap:8px}
+.export-btns .link-btn{justify-self:start;margin-top:4px}
+.copy-box{width:100%;font-family:ui-monospace,monospace;font-size:13px;margin-top:8px}
+.next-plan .btn{margin-top:10px}
+@media(max-width:600px){.pa-grid{grid-template-columns:minmax(0,1fr)}.pa{padding:12px}}
