@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--artifact:start-->
+<title>GTM Strategist Workspace</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell" id="shell">
+  <aside class="side" id="side" aria-label="Companies and projects">
+    <div class="side-head">
+      <span class="brand">GTM Strategist</span>
+      <button class="icon-btn only-mobile" id="close-side" aria-label="Close projects panel">✕</button>
+    </div>
+    <nav id="tree" class="tree" aria-label="Workspace"></nav>
+    <div class="side-foot">
+      <button class="btn ghost full" id="new-company">+ New company</button>
+      <button class="link-btn" id="open-privacy">Where my data is stored</button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+  <div class="main-col">
+    <header class="top" id="top">
+      <button class="btn ghost only-mobile" id="open-side" aria-controls="side" aria-expanded="false">Projects</button>
+      <div class="crumbs" id="crumbs" aria-live="polite"></div>
+      <ol class="route" id="route" aria-label="Steps"></ol>
+      <div class="top-actions" id="top-actions"></div>
+    </header>
+    <main id="main" class="content" tabindex="-1">
+      <p class="loading" id="boot">Loading workspace…</p>
+    </main>
+  </div>
+</div>
+<div class="modal-wrap" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" id="modal-box"></div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="agent-core.js"></script>
+<script src="app.js"></script>
+<!--artifact:end-->
+</body>
+</html>

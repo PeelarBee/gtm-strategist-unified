@@ -1,0 +1,193 @@
+{
+  "upstream": "https://github.com/PeelarBee/gtm-strategist-unified.git",
+  "commit": "d99a906638f0134659552971b1356a1db6a81585",
+  "vendoredAt": "2026-12-04T16:10:56.059Z",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "efa6914d51754c9ec0213d30f2b69675247c4146a920eeffa01e2f166b030c1f",
+      "bytes": 3759,
+      "manifestVerified": false
+    },
+    {
+      "path": "SKILL.md",
+      "sha256": "5a219d2b7329a086806f0f35209d222a84354e95fcae37109360efc4ad14cf59",
+      "bytes": 8401,
+      "manifestVerified": false
+    },
+    {
+      "path": "FRAMEWORK.md",
+      "sha256": "38e377a76150210e840fd23ef78b853de5db1ad53bad7a21e2839f59d0298dc3",
+      "bytes": 3237,
+      "manifestVerified": false
+    },
+    {
+      "path": "LIBRARY.md",
+      "sha256": "7e33539fe4379c825fcef8953c9b89c6e80c27e97a299e7278997f6395ace56a",
+      "bytes": 11975,
+      "manifestVerified": false
+    },
+    {
+      "path": "COMPATIBILITY.md",
+      "sha256": "793436f4c3b772633c50729968bce64c23418b810a3601e0ec7d9211284aebc1",
+      "bytes": 2505,
+      "manifestVerified": false
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/building-communication-engine/SKILL.md",
+      "sha256": "b6f65ba2731567986e03902b65eba38a15f80bd7216a1ec4412030714d5b2abd",
+      "bytes": 11147,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/building-gtm-system/SKILL.md",
+      "sha256": "706335002ab3c7cf53af762e64a2a0486a28884dbbdc73c0202723e5ed5d91e0",
+      "bytes": 24545,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/building-product/SKILL.md",
+      "sha256": "ad4b76d25d354246eeeb9e6dc7363d959bc78c34d374f537a39d18f0c602cf0f",
+      "bytes": 23510,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/collecting-intelligence/SKILL.md",
+      "sha256": "e6eeaa55705cd4ee42e45d8310ab77f4ad39e9855d6171fad4f4611651231461",
+      "bytes": 19729,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/crafting-positioning/SKILL.md",
+      "sha256": "d3ec4045ea3874641db879c07758d7467bca9cdbe172d7778361f9afb0a243c8",
+      "bytes": 20477,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/executing-launch/SKILL.md",
+      "sha256": "d8c2953cb2227f4d482cfc0fc75ad7a05f6e6a5368dd3f3912d6bb81056ead08",
+      "bytes": 19544,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/executing-sales/SKILL.md",
+      "sha256": "939bcaa930a3e3c3adf869d6504efd8a245010ebd6691df4b69390b8b99661cb",
+      "bytes": 28787,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/gtm-foundations/SKILL.md",
+      "sha256": "de88845d663b31d9a18bd59a75ca250dc2c759ef91ec5736b08f05b51b6b2666",
+      "bytes": 23709,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/preparing-launch-assets/SKILL.md",
+      "sha256": "06dfd70472ba5248f2405c0de28dbfb8785e7153ceb762d0df664ac0a42ccf90",
+      "bytes": 20256,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/running-marketing/SKILL.md",
+      "sha256": "8108802ad3a3c74f8edfdac1f4c3ab1c5e3561d90351242abb1e96bd1627fd44",
+      "bytes": 31309,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/setting-pricing/SKILL.md",
+      "sha256": "e7820039c4260b258f0683d080ea18670413030b760b50c30206603e15303e7c",
+      "bytes": 21651,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/.claude/skills/validating-customers/SKILL.md",
+      "sha256": "027ad6b1f2769ec5b2f3f16aa9b8d6ed859a217807cfede435ae460048019e59",
+      "bytes": 18975,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/CLAUDE.md",
+      "sha256": "62d984c9061b5dc27a7142c67d8a0f2b75e7b6ef88cb324b67dd8db0ac4c7295",
+      "bytes": 4610,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/README.md",
+      "sha256": "411da871cdfa7c70f3a83b92bbc43b2b148e877ce33057229ddd7ae1e646a105",
+      "bytes": 10057,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skills-official/my-gtm-context.md",
+      "sha256": "315840c226796e80edd8e0ad1f4371a6111c87573b326fea6a5087d724bd6a0c",
+      "bytes": 3192,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/README.md",
+      "sha256": "3480c130f77f84efe6c45e8f278846b86a6c44c16c2ec0909f323cd0c8e594cb",
+      "bytes": 1682,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/SKILL.md",
+      "sha256": "fa8c453ce1ccd087ae800819533f19f885583d69dec73ddbe1cb822cb0ed20fa",
+      "bytes": 7510,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/aeo-seo.md",
+      "sha256": "09bcec8da772a79d5fecfb182a3f33d9fea7808202719caaca639b1f5111fbe8",
+      "bytes": 4332,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/claude-workflows.md",
+      "sha256": "69e93d0035067f9ee8824777ef96797ff5df77e9166e77497b555c0ac24bebc4",
+      "bytes": 8331,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/frameworks.md",
+      "sha256": "e5db420441087f461fc22d6a34d6148263e56f0c120574d4faf5d1f061744d65",
+      "bytes": 14779,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/growth-loops.md",
+      "sha256": "a1756e34783c26464287aa8b4c0dd9be27aa0fe5ddfe4945b47d420049db2dfc",
+      "bytes": 5357,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/linkedin-playbook.md",
+      "sha256": "42ffb114d9ff41caddf423298d4500481f0962f734dbe6dd0533e5d0004b4bc4",
+      "bytes": 5678,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/my-gtm-context-template.md",
+      "sha256": "315840c226796e80edd8e0ad1f4371a6111c87573b326fea6a5087d724bd6a0c",
+      "bytes": 3192,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/prompts.md",
+      "sha256": "8ae5a62ec3bb2514e75bc8fca971411353b3437144a8fc89dee237bb7036a6d4",
+      "bytes": 4124,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/repo-architecture.md",
+      "sha256": "62abbf4ca34f4068c25ab9c6ba95a04a88882da129ff540ceb178e6de4ff147e",
+      "bytes": 6972,
+      "manifestVerified": true
+    },
+    {
+      "path": "sources/gtm-strategist-skill/references/tool-stack.md",
+      "sha256": "e29a528a30183898769e6fe9f735c1f48d81745d948a5a73dc0da21661744ab3",
+      "bytes": 9265,
+      "manifestVerified": true
+    }
+  ]
+}

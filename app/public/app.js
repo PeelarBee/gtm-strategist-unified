@@ -1,0 +1,810 @@
+/* GTM Strategist workspace — front end.
+   One UI, two storage back ends:
+   - ServerStore: the local Node server (files under app/data/).
+   - ClaudeDbStore: the private claude.ai preview (per-user private db subtree).
+   Every company and every project is its own record, so projects never share data. */
+{
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => (b % 36).toString(36)).join('');
+const nowIso = () => new Date().toISOString();
+const fmtTime = (iso) => { try { return new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); } catch { return ''; } };
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* convenience only */ } };
+
+/* ---------- Context schema (from the agent's my-gtm-context.md template) ---------- */
+const STAGES = ['', 'Idea', 'Pre-launch', 'Just launched', 'Post-launch', 'Scaling', 'Not sure'];
+const CORE = [
+  { key: 'changing', label: 'What is changing?', help: 'The product, offer, market, price or launch this project is about.', ph: 'e.g. Launching a self-serve plan for teams under 20 people' },
+  { key: 'audience', label: 'Who is it for?', help: 'The customer or buyer you have in mind. Roles, segment, geography.', ph: 'e.g. Ops leads at 10–50 person logistics companies in Spain' },
+  { key: 'stage', label: 'Current stage', type: 'stage' },
+  { key: 'known', label: 'What do we know?', help: 'Confirmed facts and evidence: interviews, usage, revenue, pilots. Leave guesses for the next field.', ph: 'e.g. 12 discovery calls; 4 asked for pricing; 2 paid pilots at €400/mo' },
+  { key: 'decision', label: 'What decision are you trying to make?', help: 'One decision. The agent will work toward it.', ph: 'e.g. Which segment do we launch to first in Q1?' },
+];
+const MORE = [
+  { key: 'unknowns', label: 'Open questions and assumptions', help: 'What you believe but have not confirmed.' },
+  { key: 'alternatives', label: 'Competitors and alternatives', help: 'Include spreadsheets, agencies, doing nothing.' },
+  { key: 'businessModel', label: 'Business model and pricing' },
+  { key: 'goals', label: 'Goal for the next 90 days' },
+  { key: 'constraints', label: 'Constraints', help: 'Timeline, budget, regulatory, team limits.' },
+  { key: 'team', label: 'Team and resources', help: 'Who can do the work, budget for GTM.' },
+  { key: 'voice', label: 'Voice and brand' },
+];
+const MORE_SHORT = [
+  { key: 'productType', label: 'Product type', ph: 'SaaS, service, physical product…' },
+  { key: 'market', label: 'B2B, B2C or both' },
+  { key: 'geography', label: 'Geography' },
+  { key: 'website', label: 'Project or product URL', help: 'Stored as text. The app never opens it.' },
+];
+const COMPANY_FIELDS = [
+  { key: 'offering', label: 'What the company does', help: 'Shared by every project in this company.', area: true },
+  { key: 'website', label: 'Website', help: 'Stored as text. The app never opens it.' },
+  { key: 'notes', label: 'Shared context', help: 'Facts true for every project: team, business model, constraints.', area: true },
+];
+
+/* ---------- Storage back ends ---------- */
+class ServerStore {
+  label = 'Local server';
+  async init() {
+    const r = await fetch('api/status');
+    if (!r.ok) throw new Error('The local server did not answer.');
+    this.status = await r.json();
+    this.where = `JSON files on the machine running the server: ${this.status.storage.location}/companies, /projects and /runs (one file per company, per project and per analysis).`;
+  }
+  async req(method, url, body) {
+    const r = await fetch(url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
+    return data;
+  }
+  listAll() { return this.req('GET', 'api/workspace'); }
+  saveCompany(c) { return this.req('PUT', `api/companies/${c.id}`, c); }
+  saveProject(p) { return this.req('PUT', `api/projects/${p.id}`, p); }
+  getProject(id) { return this.req('GET', `api/projects/${id}`); }
+  deleteProject(id) { return this.req('DELETE', `api/projects/${id}`); }
+  async deleteCompany(id) { return this.req('DELETE', `api/companies/${id}`); }
+  modelStatus() {
+    return this.status.model.configured
+      ? { ok: true, label: `${this.status.model.id} via the server's Anthropic API key` }
+      : { ok: false, label: 'Not configured', help: 'Model access is not configured on this server. Stop the server and start it with your Anthropic API key in its environment:<br><code>ANTHROPIC_API_KEY=sk-ant-… npm start</code><br>Get a key at console.anthropic.com → API keys. The key stays on the server and is never sent to this page.' };
+  }
+  listRuns(projectId) { return this.req('GET', `api/projects/${projectId}/runs`); }
+  // Starts a server-side run, then polls it until it finishes.
+  async startRun(project, company, priorRuns, onUpdate, signal) {
+    let run = await this.req('POST', `api/projects/${project.id}/runs`);
+    onUpdate(run);
+    while (run.status === 'running') {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (signal.aborted) { await this.req('POST', `api/runs/${run.id}/cancel`).catch(() => {}); }
+      try { run = await this.req('GET', `api/runs/${run.id}`); onUpdate(run); } catch { /* transient; keep polling */ }
+    }
+    return run;
+  }
+  async resumeRun(run, onUpdate, signal) { // a run started before this page loaded
+    while (run.status === 'running') {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (signal.aborted) { await this.req('POST', `api/runs/${run.id}/cancel`).catch(() => {}); }
+      try { run = await this.req('GET', `api/runs/${run.id}`); onUpdate(run); } catch { /* keep polling */ }
+    }
+    return run;
+  }
+}
+
+class ClaudeDbStore {
+  label = 'Private claude.ai storage';
+  async init() {
+    const [db, user] = await Promise.all([window.claude.use('db'), window.claude.use('user')]);
+    if (!db || !user) throw new Error('Storage is not available in this view. Open the preview while signed in to claude.ai.');
+    const uid = await user.id();
+    if (!uid) throw new Error('Could not identify your claude.ai account for private storage.');
+    const embedded = document.getElementById('agent-sources');
+    if (embedded) { const a = JSON.parse(embedded.textContent); this.sources = a.files; this.version = a.version; }
+    this.sample = await window.claude.use('sample');
+    this.db = db;
+    this.col = db.collection(`data/users/${uid}`);
+    this.where = 'Your private area of this artifact\'s claude.ai database (data/users/<your id>). Nobody else who opens the link can read it, including editors. One record per company, per project and per analysis.';
+  }
+  async listAll() {
+    const snap = await this.col.get();
+    const companies = [], projects = [];
+    for (const d of snap.docs) {
+      const v = structuredClone(d.data());
+      if (v.kind === 'company') companies.push(v); else if (v.kind === 'project') projects.push(v);
+    }
+    return { companies, projects };
+  }
+  async saveCompany(c) { await this.col.doc(`c_${c.id}`).set(c); return c; }
+  async saveProject(p) { await this.col.doc(`p_${p.id}`).set(p); return p; }
+  async getProject(id) { const s = await this.col.doc(`p_${id}`).get(); if (!s.exists) throw new Error('Project not found'); return structuredClone(s.data()); }
+  async deleteProject(id) {
+    for (const r of await this.listRuns(id)) await this.col.doc(`r_${r.id}`).delete();
+    await this.col.doc(`plan_${id}`).delete();
+    await this.col.doc(`p_${id}`).delete();
+  }
+  async deleteCompany(id, projectIds) {
+    for (const pid of projectIds) await this.deleteProject(pid);
+    await this.col.doc(`c_${id}`).delete();
+  }
+  modelStatus() {
+    if (!this.sources) return { ok: false, label: 'Agent files missing', help: 'This copy of the page was built without the agent\'s instruction files. Rebuild it with <code>npm run build:preview</code>.' };
+    if (!this.sample) return { ok: false, label: 'Unavailable here', help: 'Claude access is not available in this view. Open the preview at claude.ai while signed in. It runs on your own Claude account; no API key is needed or stored.' };
+    return { ok: true, label: 'Claude on your claude.ai account (asks permission on first run)' };
+  }
+  async listRuns(projectId) {
+    const snap = await this.col.where('kind', '==', 'run').where('projectId', '==', projectId).get();
+    return snap.docs.map((d) => structuredClone(d.data())).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  async resumeRun(run) { // an in-page run cannot outlive its page
+    if (Date.now() - Date.parse(run.createdAt) < 15 * 60 * 1000 && runsInPage.has(run.id)) return run;
+    const r = { ...run, status: 'error', error: { code: 'interrupted', message: 'The page was closed or reloaded while this analysis was running. Run it again.' } };
+    await this.col.doc(`r_${r.id}`).set(r); return r;
+  }
+  // Runs the same two-step agent as the server, from this page, through
+  // claude.ai's sample capability (the viewer's own Claude account; no key).
+  async startRun(project, company, priorRuns, onUpdate, signal) {
+    const C = window.GTMAgentCore;
+    const run = {
+      kind: 'run', id: newId(), projectId: project.id, companyId: company.id, createdAt: nowIso(),
+      status: 'running', stage: 'routing', backend: 'claude.ai', model: 'claude.ai (complex tier)',
+      agent: { commit: this.version.commit, upstream: this.version.upstream },
+      input: { projectName: project.name, context: project.context || {}, company: { name: company.name, offering: company.offering || '', notes: company.notes || '', website: company.website || '' } },
+      sent: C.sendManifest(company, project, priorRuns),
+    };
+    runsInPage.add(run.id);
+    const ref = this.col.doc(`r_${run.id}`);
+    const save = async (patch) => { Object.assign(run, patch); onUpdate(structuredClone(run)); await ref.set(run); };
+    await save({});
+    const t0 = Date.now();
+    try {
+      const ctxMd = C.contextMarkdown(company, project);
+      const priorMd = C.priorOutputsMarkdown(priorRuns);
+      const routeText = C.routePrompt(this.sources, ctxMd, priorMd);
+      const r1 = await this.sample.json(routeText, { modelTier: 'default', effort: 'medium', cache: false, signal });
+      const route = C.validateRoute(r1, this.sources);
+      const gen = C.generationPrompt(this.sources, route, ctxMd, priorMd, localDate());
+      await save({ stage: 'generating', route, loaded: gen.loaded });
+      const r2 = await this.sample.json(gen.prompt, { modelTier: 'complex', effort: 'high', cache: false, signal });
+      const result = C.normalizeResult(r2, route, gen.loaded);
+      await save({ status: 'done', stage: 'done', result, sentChars: { routing: routeText.length, generation: gen.prompt.length }, durationMs: Date.now() - t0, finishedAt: nowIso() });
+    } catch (e) {
+      const err = sampleError(e);
+      await save({ status: err.code === 'cancelled' ? 'cancelled' : 'error', error: err, durationMs: Date.now() - t0, finishedAt: nowIso() }).catch(() => {});
+    } finally { runsInPage.delete(run.id); }
+    return run;
+  }
+}
+const runsInPage = new Set();
+const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+function sampleError(e) {
+  const code = e?.code || 'error';
+  const M = {
+    not_granted: 'You declined Claude access for this page. Allow it from the artifact\'s Permissions menu, then retry.',
+    rate_limited: 'Your Claude usage limit or the page\'s rate limit was reached. Wait a few minutes, then retry.',
+    sampling_disabled: 'Claude access from artifacts is turned off for your account or organization.',
+    session_expired: 'Your claude.ai session expired. Reload the page, then retry.',
+    prompt_too_large: 'The context is too large to send. Shorten the longest fields, then retry.',
+    invalid_json: 'The agent\'s answer could not be read as structured data. Retry.',
+    refused: 'Claude declined this request.',
+    empty_completion: 'Claude returned an empty answer. Retry.',
+    upstream_error: 'Claude had a temporary problem. Retry.',
+    cancelled: 'Cancelled.',
+  };
+  return { code, message: M[code] || e?.message || String(e) };
+}
+
+/* ---------- State ---------- */
+const S = {
+  store: null, companies: [], projects: [],
+  view: { kind: 'boot' }, // {kind:'empty'} | {kind:'company', id} | {kind:'project', id, step}
+  draft: null,           // working copy of the open record
+  dirty: false, saving: false, lastError: null,
+  runs: [], selectedRunId: null, live: new Map(), // projectId -> {run, ctl}
+};
+const byName = (a, b) => (a.name || '').localeCompare(b.name || '');
+const companyOf = (id) => S.companies.find((c) => c.id === id);
+const projectOf = (id) => S.projects.find((p) => p.id === id);
+const projectsIn = (cid) => S.projects.filter((p) => p.companyId === cid).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+/* ---------- Navigation with unsaved-changes guard ---------- */
+async function go(view, { skipGuard = false } = {}) {
+  if (!skipGuard && S.dirty) {
+    const choice = await ask({
+      title: 'Save changes first?',
+      body: '<p>You have unsaved changes in this record.</p>',
+      buttons: [{ v: 'cancel', label: 'Stay here', cls: 'ghost' }, { v: 'discard', label: 'Discard changes', cls: 'danger-ghost' }, { v: 'save', label: 'Save and continue', cls: 'primary' }],
+    });
+    if (choice === 'cancel' || choice == null) return false;
+    if (choice === 'save' && !(await save())) return false;
+  }
+  S.view = view; S.dirty = false; S.lastError = null;
+  if (view.kind === 'project') {
+    try { S.draft = structuredClone(await S.store.getProject(view.id)); }
+    catch { S.draft = structuredClone(projectOf(view.id)); }
+    view.step = view.step || 'context';
+    await loadRuns(view.id);
+    const tag = `project-${view.id}${view.step === 'context' ? '' : '-' + view.step}`;
+    lsSet('gtm:last', tag);
+    setHash(tag);
+  } else if (view.kind === 'company') {
+    S.draft = structuredClone(companyOf(view.id));
+    lsSet('gtm:last', `company-${view.id}`);
+    setHash(`company-${view.id}`);
+  } else { S.draft = null; setHash(''); }
+  closeSide();
+  render();
+  $('#main').focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+  return true;
+}
+function setHash(h) {
+  const want = h ? `#${h}` : '';
+  if (location.hash !== want) history.replaceState(null, '', want || location.pathname + location.search);
+}
+function viewFromHash(h) {
+  const m = /^#?(project|company)-([a-z0-9]{8,32})(?:-(recommendation|plan))?$/.exec(h || '');
+  if (!m) return null;
+  if (m[1] === 'project' && projectOf(m[2])) return { kind: 'project', id: m[2], step: m[3] || 'context' };
+  if (m[1] === 'company' && companyOf(m[2])) return { kind: 'company', id: m[2] };
+  return null;
+}
+
+/* ---------- Saving ---------- */
+async function save() {
+  if (!S.draft || S.saving) return false;
+  S.saving = true; S.lastError = null; renderSaveState();
+  const rec = structuredClone(S.draft);
+  rec.name = (rec.name || '').trim() || (rec.kind === 'company' ? 'Untitled company' : 'Untitled project');
+  rec.updatedAt = nowIso();
+  try {
+    if (rec.kind === 'company') {
+      await S.store.saveCompany(rec);
+      S.companies = S.companies.filter((c) => c.id !== rec.id).concat(rec);
+    } else {
+      await S.store.saveProject(rec);
+      S.projects = S.projects.filter((p) => p.id !== rec.id).concat(rec);
+    }
+    S.draft = rec; S.dirty = false; S.saving = false;
+    render(); toast('Saved');
+    return true;
+  } catch (e) {
+    S.saving = false; S.lastError = `Not saved: ${e.message || e}. Your edits are still on screen. Try again.`;
+    renderSaveState();
+    return false;
+  }
+}
+
+async function createCompany(name, offering) {
+  const c = { kind: 'company', id: newId(), name: name.trim() || 'Untitled company', offering: offering.trim(), website: '', notes: '', createdAt: nowIso(), updatedAt: nowIso() };
+  await S.store.saveCompany(c);
+  S.companies.push(c);
+  return c;
+}
+async function createProject(companyId, name) {
+  const p = { kind: 'project', id: newId(), companyId, name: name.trim() || 'Untitled project', context: { stage: '' }, createdAt: nowIso(), updatedAt: nowIso() };
+  await S.store.saveProject(p);
+  S.projects.push(p);
+  return p;
+}
+
+/* ---------- Rendering ---------- */
+function render() {
+  renderTree(); renderCrumbs(); renderRoute();
+  const v = S.view, main = $('#main');
+  if (v.kind === 'empty') main.innerHTML = viewEmpty();
+  else if (v.kind === 'company') main.innerHTML = viewCompany();
+  else if (v.kind === 'project' && v.step === 'recommendation') main.innerHTML = viewRecommendation();
+  else if (v.kind === 'project') main.innerHTML = viewProject();
+  if (v.kind === 'project' && v.step === 'recommendation') {
+    const live = S.live.get(v.id);
+    $('#top-actions').innerHTML = live
+      ? '<span class="save-state" role="status">Analysis running…</span><button class="btn primary" disabled>Running…</button>'
+      : `<button class="btn primary" id="run-btn">${S.runs.length ? 'Rerun GTM analysis' : 'Run GTM analysis'}</button>`;
+    $('#run-btn')?.addEventListener('click', runAnalysis);
+  } else {
+    $('#top-actions').innerHTML = S.draft ? '<span class="save-state" id="save-state" role="status"></span><button class="btn primary" id="save-btn">Save</button>' : '';
+    $('#save-btn')?.addEventListener('click', save);
+  }
+  bindMain();
+  renderSaveState();
+}
+
+function renderTree() {
+  const tree = $('#tree');
+  if (!S.companies.length) { tree.innerHTML = '<p class="tree-empty">No companies yet.</p>'; return; }
+  const cur = S.view;
+  tree.innerHTML = S.companies.slice().sort(byName).map((c) => {
+    const pjs = projectsIn(c.id);
+    const coCurrent = (cur.kind === 'company' && cur.id === c.id) || (cur.kind === 'project' && projectOf(cur.id)?.companyId === c.id);
+    return `<div class="co">
+      <button class="co-btn" data-go-company="${esc(c.id)}" aria-current="${coCurrent}">${esc(c.name)}<span class="co-count">${pjs.length} project${pjs.length === 1 ? '' : 's'}</span></button>
+      <ul class="pj-list">
+        ${pjs.map((p) => `<li><button class="pj-btn" data-go-project="${esc(p.id)}" ${cur.kind === 'project' && cur.id === p.id ? 'aria-current="page"' : ''}>${esc(p.name)}<span class="pj-meta">${p.context?.stage ? esc(p.context.stage) + ' · ' : ''}edited ${esc(fmtTime(p.updatedAt))}</span></button></li>`).join('')}
+        <li><button class="add-pj" data-new-project="${esc(c.id)}">+ New project</button></li>
+      </ul>
+    </div>`;
+  }).join('');
+}
+
+function renderCrumbs() {
+  const v = S.view, el = $('#crumbs');
+  if (v.kind === 'project') {
+    const p = S.draft || projectOf(v.id), c = companyOf(p?.companyId);
+    el.innerHTML = `<span class="c-co">${esc(c?.name)}</span><span class="c-sep">/</span><span class="c-pj">${esc(p?.name || 'Untitled project')}</span>`;
+  } else if (v.kind === 'company') {
+    el.innerHTML = `<span class="c-pj">${esc(S.draft?.name || companyOf(v.id)?.name)}</span><span class="c-none">· no project open</span>`;
+  } else el.innerHTML = '<span class="c-none">No company open</span>';
+}
+
+const STEPS = [
+  { key: 'context', label: 'Context' },
+  { key: 'recommendation', label: 'Recommendation' },
+  { key: 'plan', label: 'Plan & decisions', soon: true },
+];
+function renderRoute() {
+  const v = S.view, el = $('#route');
+  if (v.kind !== 'project') { el.innerHTML = ''; return; }
+  el.innerHTML = STEPS.map((s, i) => `<li><button class="stn" data-step="${s.key}" ${s.soon ? 'disabled title="Built in the next screen"' : ''} ${v.step === s.key ? 'aria-current="step"' : ''}><span class="dot" aria-hidden="true"></span>${i + 1}.<span class="lbl"> ${s.label}</span>${s.soon ? ' <span class="soon">(next build)</span>' : ''}</button></li>`).join('');
+}
+
+function renderSaveState() {
+  const el = $('#save-state'); const btn = $('#save-btn'); const err = $('#save-error');
+  if (btn) { btn.disabled = S.saving || !S.dirty; btn.textContent = S.saving ? 'Saving…' : 'Save'; }
+  if (err) { err.hidden = !S.lastError; err.textContent = S.lastError || ''; }
+  if (!el) return;
+  if (S.saving) { el.className = 'save-state'; el.textContent = 'Saving…'; }
+  else if (S.lastError) { el.className = 'save-state err'; el.textContent = 'Not saved'; }
+  else if (S.dirty) { el.className = 'save-state dirty'; el.textContent = 'Unsaved changes'; }
+  else if (S.draft?.updatedAt) { el.className = 'save-state ok'; el.textContent = `Saved ${fmtTime(S.draft.updatedAt)}`; }
+  else el.textContent = '';
+}
+
+function viewEmpty() {
+  return `<section class="empty">
+    <h1>Start with a company</h1>
+    <p>Your workspace is empty. Add a company, then a project for each change you are taking to market. Each project keeps its own context, recommendations and plan.</p>
+    <div class="route-art" aria-hidden="true"><i></i><span></span><i class="off"></i><span></span><i class="off"></i></div>
+    <div class="route-labels" aria-hidden="true"><span>Context</span><span>Recommendation</span><span>Plan</span></div>
+    <form id="first-company" autocomplete="off">
+      <div class="field"><label for="fc-name">Company name</label><input type="text" id="fc-name" required maxlength="120" placeholder="e.g. Northwind Analytics"></div>
+      <div class="field"><label for="fc-offering">What the company does <span class="opt">(optional)</span></label><textarea id="fc-offering" maxlength="4000" placeholder="One or two sentences"></textarea></div>
+      <div class="actions"><button class="btn primary" type="submit">Create company</button></div>
+    </form>
+  </section>`;
+}
+
+function fieldHtml(f, value, prefix) {
+  const id = `${prefix}-${f.key}`;
+  const help = f.help ? `<p class="help" id="${id}-help">${esc(f.help)}</p>` : '';
+  const desc = f.help ? ` aria-describedby="${id}-help"` : '';
+  if (f.type === 'stage') {
+    return `<div class="field"><label for="${id}">${esc(f.label)}</label>
+      <select id="${id}" data-field="${f.key}">${STAGES.map((s) => `<option value="${esc(s)}" ${s === (value || '') ? 'selected' : ''}>${s ? esc(s) : 'Not set'}</option>`).join('')}</select></div>`;
+  }
+  const input = f.short
+    ? `<input type="text" id="${id}" data-field="${f.key}" value="${esc(value)}" maxlength="500" placeholder="${esc(f.ph || '')}"${desc}>`
+    : `<textarea id="${id}" data-field="${f.key}" maxlength="8000" placeholder="${esc(f.ph || '')}"${desc}>${esc(value)}</textarea>`;
+  return `<div class="field"><label for="${id}">${esc(f.label)}</label>${help}${input}</div>`;
+}
+
+function viewCompany() {
+  const c = S.draft; const pjs = projectsIn(c.id);
+  return `<div class="wrap">
+    <div class="page-head">
+      <div><h1>${esc(c.name)}</h1><p class="lede">Company details are shared by all of its projects. Project details stay inside each project.</p></div>
+      
+    </div>
+    <p class="banner err" id="save-error" role="alert" hidden></p>
+    <div class="grid2"><div>
+      <section class="section"><h2>Projects</h2>
+        ${pjs.length ? '' : '<p class="hint">No projects yet. A project is one change you are taking to market: a launch, a new segment, a pricing change.</p>'}
+        <div class="pj-cards">${pjs.map((p) => `<button class="pj-card" data-go-project="${esc(p.id)}"><strong>${esc(p.name)}</strong><span>${esc(p.context?.stage || 'Stage not set')} · edited ${esc(fmtTime(p.updatedAt))}</span></button>`).join('')}</div>
+        <form id="new-project-form" class="actions" style="margin-top:16px" autocomplete="off">
+          <label for="np-name" class="opt" style="width:100%">New project name</label>
+          <input type="text" id="np-name" maxlength="120" placeholder="e.g. Q1 self-serve launch" style="flex:1 1 240px">
+          <button class="btn ${pjs.length ? 'ghost' : 'primary'}" type="submit">Create project</button>
+        </form>
+      </section>
+      <section class="section"><h2>Company details</h2>
+        <div class="field"><label for="co-name">Company name</label><input type="text" id="co-name" data-field="name" value="${esc(c.name)}" maxlength="120"></div>
+        ${COMPANY_FIELDS.map((f) => fieldHtml({ ...f, short: !f.area }, c[f.key], 'co')).join('')}
+      </section>
+      <div class="danger-zone"><p>Delete this company and its ${pjs.length} project${pjs.length === 1 ? '' : 's'}, including their saved context and results.</p><button class="btn danger-ghost" id="delete-company">Delete company</button></div>
+    </div>
+    <aside class="rail">${privacyCard()}</aside></div>
+  </div>`;
+}
+
+function readiness(ctx) {
+  const items = CORE.map((f) => ({ label: f.label, ok: Boolean((ctx[f.key] || '').trim()) }));
+  return { items, n: items.filter((i) => i.ok).length };
+}
+
+function viewProject() {
+  const p = S.draft; const ctx = p.context || {}; const c = companyOf(p.companyId);
+  const r = readiness(ctx);
+  const extra = MORE.concat(MORE_SHORT).filter((f) => (ctx[f.key] || '').trim()).length;
+  return `<div class="wrap">
+    <div class="page-head">
+      <div><h1>Project context</h1><p class="lede">Capture what you know. Every field is optional; the agent will list what it still needs.</p></div>
+      
+    </div>
+    <p class="banner err" id="save-error" role="alert" hidden></p>
+    <div class="grid2"><form id="ctx-form" autocomplete="off" novalidate>
+      <section class="section">
+        <div class="field"><label for="pj-name">Project name</label><input type="text" id="pj-name" data-name value="${esc(p.name)}" maxlength="120"></div>
+      </section>
+      <section class="section"><h2>The decision</h2><p class="hint">The five things the agent uses first.</p>
+        ${CORE.map((f) => fieldHtml(f, ctx[f.key], 'pj')).join('')}
+      </section>
+      <details class="more" ${extra ? 'open' : ''}><summary>More context <span class="opt">optional · ${extra} filled</span></summary>
+        <div class="row2">${MORE_SHORT.map((f) => fieldHtml({ ...f, short: true }, ctx[f.key], 'pj')).join('')}</div>
+        ${MORE.map((f) => fieldHtml(f, ctx[f.key], 'pj')).join('')}
+      </details>
+      <div class="danger-zone"><p>Delete this project and everything saved in it. Other projects are not affected.</p><button class="btn danger-ghost" type="button" id="delete-project">Delete project</button></div>
+    </form>
+    <aside class="rail">
+      <div class="card" id="ready-card"><h3>Context checklist</h3>
+        <p class="small"><strong>${r.n} of 5</strong> core inputs filled</p>
+        <div class="meter" aria-hidden="true"><span style="width:${r.n * 20}%"></span></div>
+        <ul class="ready">${r.items.map((i) => `<li class="${i.ok ? 'y' : 'n'}"><span class="mk" aria-hidden="true">${i.ok ? '✓' : ''}</span><span>${esc(i.label)}<span class="sr-only">${i.ok ? ' (filled)' : ' (empty)'}</span></span></li>`).join('')}</ul>
+        <p class="small" style="margin-top:12px">Company context from <strong>${esc(c?.name)}</strong> is included. <button class="link-btn" type="button" data-go-company="${esc(c?.id)}">Edit company</button></p>
+        <button class="btn ghost full" type="button" data-step-go="recommendation" style="margin-top:12px">Next: Recommendation →</button>
+      </div>
+      ${privacyCard()}
+    </aside></div>
+  </div>`;
+}
+
+function privacyCard() {
+  return `<div class="card"><h3>Your data</h3>
+    <dl class="kv"><dt>Stored</dt><dd>${esc(S.store.label)}</dd><dt>Sent to a model</dt><dd>Only when you press Run GTM analysis: this project's saved context, company details and earlier results.</dd></dl>
+    <button class="link-btn" type="button" data-privacy>Details and deleting data</button></div>`;
+}
+
+/* ---------- Screen 2: Recommendation ---------- */
+const FIELD_LABELS = Object.fromEntries([...CORE, ...MORE, ...MORE_SHORT].map((f) => [f.key, f.label.replace(/\?$/, '')]));
+const ctxVal = (v) => (typeof v === 'string' ? v.trim() : '');
+
+async function loadRuns(projectId) {
+  try { S.runs = await S.store.listRuns(projectId); } catch { S.runs = []; }
+  for (const r of S.runs) {
+    if (r.status === 'running' && !S.live.has(projectId)) {
+      const ctl = new AbortController();
+      S.live.set(projectId, { run: r, ctl });
+      S.store.resumeRun(r, (u) => onRunUpdate(projectId, u), ctl.signal).then((fin) => onRunUpdate(projectId, fin, true));
+    }
+  }
+  S.selectedRunId = S.runs.find((r) => r.status === 'done')?.id || S.runs[0]?.id || null;
+}
+
+function onRunUpdate(projectId, run, finished = false) {
+  const live = S.live.get(projectId);
+  if (finished || run.status !== 'running') S.live.delete(projectId); else if (live) live.run = run;
+  const i = S.runs.findIndex((r) => r.id === run.id);
+  if (S.view.kind === 'project' && S.view.id === projectId) {
+    if (i >= 0) S.runs[i] = run; else S.runs.unshift(run);
+    if (run.status !== 'running') { S.selectedRunId = run.id; if (finished) toast(run.status === 'done' ? 'Analysis ready' : run.status === 'cancelled' ? 'Analysis cancelled' : 'Analysis failed'); }
+    if (S.view.step === 'recommendation') { const y = window.scrollY; render(); window.scrollTo(0, y); }
+  }
+}
+
+async function runAnalysis() {
+  const pid = S.view.id;
+  if (S.live.has(pid)) return;
+  const ms = S.store.modelStatus();
+  if (!ms.ok) { render(); $('#model-help')?.scrollIntoView({ block: 'center' }); return; }
+  const project = projectOf(pid), company = companyOf(project.companyId);
+  const ctl = new AbortController();
+  S.live.set(pid, { run: { status: 'running', stage: 'starting', createdAt: nowIso() }, ctl });
+  render();
+  try {
+    const prior = S.runs.filter((r) => r.status === 'done');
+    const fin = await S.store.startRun(project, company, prior, (u) => onRunUpdate(pid, u), ctl.signal);
+    onRunUpdate(pid, fin, true);
+  } catch (e) {
+    S.live.delete(pid);
+    S.runError = { projectId: pid, message: e.message || String(e) };
+    if (S.view.id === pid) render();
+  }
+}
+
+function changedSince(run) {
+  const p = projectOf(run.projectId), c = companyOf(run.companyId);
+  if (!p) return [];
+  const now = p.context || {}, then = run.input?.context || {};
+  const keys = [...new Set([...Object.keys(now), ...Object.keys(then)])].filter((k) => ctxVal(now[k]) !== ctxVal(then[k]));
+  const out = keys.map((k) => FIELD_LABELS[k] || k);
+  for (const k of ['offering', 'notes', 'website']) if (ctxVal(c?.[k]) !== ctxVal(run.input?.company?.[k])) out.push(`Company ${k === 'offering' ? 'description' : k}`);
+  if ((p.name || '') !== (run.input?.projectName || '')) out.push('Project name');
+  return out;
+}
+
+/* Minimal, escape-first Markdown renderer for agent output. */
+function md(text) {
+  const inline = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  const lines = String(text || '').replace(/\r/g, '').split('\n');
+  let html = '', list = null, para = [], i = 0;
+  const flushP = () => { if (para.length) { html += `<p>${inline(para.join(' '))}</p>`; para = []; } };
+  const flushL = () => { if (list) { html += `</${list}>`; list = null; } };
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) { flushP(); flushL(); const buf = []; i++; while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]); i++; html += `<pre class="scroll"><code>${esc(buf.join('\n'))}</code></pre>`; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l)) {
+      flushP(); flushL(); const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+      const cells = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
+      html += `<div class="scroll"><table class="md-table"><thead><tr>${cells(body[0]).map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${body.slice(1).map((r) => `<tr>${cells(r).map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      continue;
+    }
+    const h = /^(#{1,6})\s+(.*)$/.exec(l);
+    if (h) { flushP(); flushL(); const lv = Math.min(6, h[1].length + 2); html += `<h${lv}>${inline(h[2])}</h${lv}>`; i++; continue; }
+    const li = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(l);
+    if (li) { flushP(); const want = li[1] ? 'ol' : 'ul'; if (list !== want) { flushL(); html += `<${want}>`; list = want; } html += `<li>${inline(li[2])}</li>`; i++; continue; }
+    if (/^\s*>\s?/.test(l)) { flushP(); flushL(); html += `<blockquote>${inline(l.replace(/^\s*>\s?/, ''))}</blockquote>`; i++; continue; }
+    if (!l.trim()) { flushP(); flushL(); i++; continue; }
+    if (/^\s*(---|\*\*\*)\s*$/.test(l)) { flushP(); flushL(); html += '<hr>'; i++; continue; }
+    flushL(); para.push(l.trim()); i++;
+  }
+  flushP(); flushL();
+  return html;
+}
+
+const stageLabel = { starting: 'Starting', routing: 'Selecting workflow and references', generating: 'Writing the recommendation', done: 'Done' };
+function viewRecommendation() {
+  const pid = S.view.id; const p = projectOf(pid) || S.draft; const c = companyOf(p.companyId);
+  const live = S.live.get(pid);
+  const ms = S.store.modelStatus();
+  const run = S.runs.find((r) => r.id === S.selectedRunId);
+  const latestDone = S.runs.find((r) => r.status === 'done');
+  const r = readiness(p.context || {});
+  let body = '';
+  if (live) body = progressCard(live.run);
+  else if (run?.status === 'done') body = resultView(run);
+  else if (run && (run.status === 'error' || run.status === 'cancelled')) body = errorCard(run.error?.message || 'The analysis did not finish.', run.status === 'cancelled');
+  else body = emptyRec(r);
+  const runErr = S.runError?.projectId === pid ? S.runError.message : '';
+  const changed = run?.status === 'done' && !live ? changedSince(run) : [];
+  return `<div class="wrap">
+    <div class="page-head"><div><h1>Recommendation</h1><p class="lede">The agent reads this project's saved context and earlier results, selects a workflow and references from the GTM Strategist library, and drafts your next step.</p></div></div>
+    ${!ms.ok ? `<div class="banner warn" id="model-help" role="alert"><strong>Model access needed.</strong> ${ms.help}</div>` : ''}
+    ${runErr ? `<div class="banner err" role="alert">Could not start the analysis: ${esc(runErr)}</div>` : ''}
+    ${changed.length ? `<div class="banner warn">Context changed since this analysis: ${esc(changed.join(', '))}. Rerun to update it. This result stays in the history.</div>` : ''}
+    ${run && latestDone && run.id !== latestDone.id && run.status === 'done' ? '<div class="banner info">You are viewing an earlier analysis.</div>' : ''}
+    <div class="grid2"><div class="rec-main">${body}</div>
+    <aside class="rail">
+      <div class="card"><h3>Analyses</h3>${S.runs.length ? `<ol class="runs">${S.runs.map((x, i) => `<li><button class="run-item" data-run="${esc(x.id)}" ${x.id === S.selectedRunId && !live ? 'aria-current="true"' : ''}>
+        <span class="run-top"><span class="pill ${x.status}">${x.status === 'done' ? (i === S.runs.findIndex((y) => y.status === 'done') ? 'Latest' : 'Earlier') : esc(x.status)}</span><span class="run-time">${esc(fmtTime(x.createdAt))}</span></span>
+        <span class="run-head">${esc(x.result?.headline || (x.status === 'running' ? stageLabel[x.stage] || 'Running' : x.error?.message || ''))}</span>
+        ${x.route ? `<span class="run-meta">Phase ${x.route.phase} · Task ${esc(x.route.tasks.join(', '))}</span>` : ''}</button></li>`).join('')}</ol>` : '<p class="small">No analyses yet.</p>'}</div>
+      <div class="card"><h3>What a run sends</h3>
+        <ul class="plain small">
+          <li>This project's saved context (${r.n} of 5 main fields, plus any extra context)</li>
+          <li>${esc(c?.name)} company details</li>
+          <li>Up to 3 earlier results from this project</li>
+          <li>The agent's instructions: SKILL.md, FRAMEWORK.md, LIBRARY.md, then the selected workflow and reference sections</li>
+        </ul>
+        <p class="small" style="margin-top:8px"><strong>Model:</strong> ${esc(ms.label)}</p>
+        <p class="small">Unsaved edits on the Context step are not sent.</p>
+        <button class="link-btn" type="button" data-step-go="context">Edit context</button></div>
+    </aside></div></div>`;
+}
+
+function emptyRec(r) {
+  return `<section class="card big"><h2>No analysis yet</h2>
+    <p class="muted" style="margin-top:8px">Press <strong>Run GTM analysis</strong>. The agent will pick the workflow task that moves your decision forward and draft it. Missing inputs are listed as questions, not invented.</p>
+    <p class="small" style="margin-top:12px"><strong>${r.n} of 5</strong> main context fields filled. ${r.n < 3 ? 'You can run now, but more context gives a more specific recommendation.' : ''}</p>
+    <div class="actions" style="margin-top:16px"><button class="btn primary" data-run-now>Run GTM analysis</button><button class="btn ghost" data-step-go="context">Review context</button></div></section>`;
+}
+
+function progressCard(run) {
+  const st = run.stage || 'starting';
+  const steps = [['routing', 'Read context, select workflow and references'], ['generating', 'Write recommendation and draft deliverable']];
+  const idx = steps.findIndex((x) => x[0] === st);
+  return `<section class="card big progress" aria-live="polite" aria-busy="true"><h2>Running analysis</h2>
+    <ol class="steps">${steps.map(([k, label], i) => `<li class="${i < idx ? 'done' : i === idx ? 'now' : ''}"><span class="mk" aria-hidden="true">${i < idx ? '✓' : ''}</span>${esc(label)}${i === idx ? ' <span class="spinner" aria-hidden="true"></span>' : ''}</li>`).join('')}</ol>
+    ${run.route ? `<p class="small" style="margin-top:12px">Selected: <strong>Phase ${run.route.phase} ${esc(run.route.phase_name)}</strong>, Task ${esc(run.route.tasks.join(', '))}${run.route.references.length ? ` · ${esc(run.route.references.map((x) => x.file).join(', '))}` : ''}</p>` : ''}
+    <p class="small" style="margin-top:8px">Elapsed <span id="elapsed" data-since="${esc(run.createdAt)}">0s</span>. A run usually takes 1–3 minutes. You can switch projects; it keeps going.</p>
+    <div class="actions" style="margin-top:14px"><button class="btn ghost" data-cancel-run>Cancel</button></div></section>`;
+}
+
+function errorCard(msg, cancelled) {
+  return `<section class="card big ${cancelled ? '' : 'err-card'}" role="alert"><h2>${cancelled ? 'Analysis cancelled' : 'The analysis did not finish'}</h2>
+    <p style="margin-top:8px">${esc(msg)}</p>
+    <p class="small" style="margin-top:8px">No result was produced. The attempt stays in the history; earlier results are unchanged.</p>
+    <div class="actions" style="margin-top:14px"><button class="btn primary" data-run-now>Retry analysis</button><button class="btn ghost" data-step-go="context">Review context</button></div></section>`;
+}
+
+function resultView(run) {
+  const x = run.result; const w = x.workflow_used;
+  const loaded = run.loaded || [];
+  const li = (a) => a.length ? `<ul>${a.map((v) => `<li>${esc(v)}</li>`).join('')}</ul>` : '<p class="small">None listed.</p>';
+  return `<section class="hero-rec"><p class="eyebrow-plain">Recommended next step</p><h2 class="rec-head">${esc(x.headline)}</h2><div class="prose">${md(x.recommendation)}</div>
+    ${x.next_validation_action?.action ? `<div class="nva"><strong>Next validation action:</strong> ${esc(x.next_validation_action.action)}${x.next_validation_action.success_measure ? `<br><span class="small">Success measure: ${esc(x.next_validation_action.success_measure)}</span>` : ''}</div>` : ''}</section>
+
+  <section class="rec-sec"><h3>Why the agent chose this</h3>${li(x.why)}
+    ${x.alternatives.length ? `<h4>Alternatives it considered</h4><ul>${x.alternatives.map((a) => `<li><strong>${esc(a.option)}</strong>: ${esc(a.why_not_now)}</li>`).join('')}</ul>` : ''}
+    ${run.route?.rationale ? `<h4>Routing rationale</h4><p>${esc(run.route.rationale)}</p>` : ''}</section>
+
+  <section class="rec-sec"><h3>Workflow and references used</h3>
+    <dl class="kv wide"><dt>Mode</dt><dd>${esc((w.mode || '').replace(/_/g, ' '))}</dd>
+    <dt>Workflow</dt><dd>Phase ${w.phase}: ${esc(w.phase_name)} <span class="small">(${esc(w.slug || '')})</span></dd>
+    <dt>Task${w.tasks.length > 1 ? 's' : ''}</dt><dd>${w.tasks.map((t) => `Task ${t.number}${t.name ? `: ${esc(t.name)}` : ''}${t.output_file ? ` → <code>${esc(t.output_file)}</code>` : ''}`).join('<br>')}</dd></dl>
+    ${x.references_used.length ? `<h4>References</h4><ul>${x.references_used.map((r) => `<li><strong>${esc(r.file)}</strong>${r.section ? ` · ${esc(r.section)}` : ''}${r.loaded ? '' : ' <span class="pill warn">not in loaded set</span>'}<br><span class="small">${esc(r.how_used)}</span></li>`).join('')}</ul>` : '<p class="small">No supporting references were needed.</p>'}
+    <details class="more"><summary>Instructions loaded for this run (${loaded.length})</summary><ul class="small">${loaded.map((l) => `<li><code>${esc(l.file)}</code> · ${esc(l.section)}</li>`).join('')}</ul></details></section>
+
+  <section class="rec-sec confirm"><h3>Still needs your confirmation</h3>
+    ${x.to_confirm.length ? `<ul class="qs">${x.to_confirm.map((q) => `<li>${q.blocking ? '<span class="pill err">Blocking</span> ' : ''}<strong>${esc(q.question)}</strong><br><span class="small">${esc(q.why_it_matters)}</span></li>`).join('')}</ul>` : '<p class="small">Nothing listed.</p>'}
+    ${x.approvals_required.length ? `<h4>Approvals required before any external action</h4>${li(x.approvals_required)}` : ''}</section>
+
+  <section class="rec-sec two"><div><h3>Confirmed facts used</h3>${li(x.confirmed_facts)}</div><div><h3>Assumptions</h3>${li(x.assumptions)}</div></section>
+  ${x.risks.length ? `<section class="rec-sec"><h3>Risks</h3>${li(x.risks)}</section>` : ''}
+
+  <section class="rec-sec"><h3>Draft deliverable: ${esc(x.deliverable.title || 'Draft')}</h3><p class="small">Suggested filename <code>${esc(x.deliverable.filename)}</code> · Draft, not approved</p>
+    <details class="more deliverable"><summary>Show draft</summary><div class="prose">${md(x.deliverable.markdown)}</div></details></section>
+
+  <details class="more run-details"><summary>Run details</summary><dl class="kv wide">
+    <dt>Run</dt><dd>${esc(fmtTime(run.createdAt))} · ${Math.round((run.durationMs || 0) / 1000)}s</dd>
+    <dt>Model</dt><dd>${esc(run.model)}${run.servedBy ? ` (served by ${esc([...new Set(run.servedBy)].join(', '))})` : ''}</dd>
+    ${run.usage ? `<dt>Tokens</dt><dd>${run.usage.input_tokens} in · ${run.usage.output_tokens} out</dd>` : ''}
+    <dt>Agent version</dt><dd><code>${esc((run.agent?.commit || '').slice(0, 7))}</code> of ${esc(run.agent?.upstream || '')}</dd>
+    <dt>Context sent</dt><dd>${esc((run.sent?.projectFields || []).map((k) => FIELD_LABELS[k] || k).join(', ') || 'none')}; company: ${esc((run.sent?.companyFields || []).join(', ') || 'name only')}</dd>
+    <dt>Prior results sent</dt><dd>${run.sent?.priorRunIds?.length || 0}</dd>
+    ${run.sentChars ? `<dt>Prompt size</dt><dd>${run.sentChars.routing.toLocaleString()} + ${run.sentChars.generation.toLocaleString()} characters</dd>` : ''}
+  </dl></details>`;
+}
+
+setInterval(() => { const el = document.getElementById('elapsed'); if (el) el.textContent = `${Math.max(0, Math.round((Date.now() - Date.parse(el.dataset.since)) / 1000))}s`; }, 1000);
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-run],[data-run-now],[data-cancel-run],[data-step-go],.stn[data-step]');
+  if (!t || S.view.kind !== 'project') return;
+  if (t.dataset.run) { S.selectedRunId = t.dataset.run; S.runError = null; render(); $('#main').focus({ preventScroll: true }); }
+  else if (t.hasAttribute('data-run-now')) { S.runError = null; runAnalysis(); }
+  else if (t.hasAttribute('data-cancel-run')) { S.live.get(S.view.id)?.ctl.abort(); t.disabled = true; t.textContent = 'Cancelling…'; }
+  else { const step = t.dataset.stepGo || t.dataset.step; if (step !== S.view.step) go({ kind: 'project', id: S.view.id, step }); }
+});
+
+/* ---------- Event wiring ---------- */
+function bindMain() {
+  const main = $('#main');
+  const fc = $('#first-company', main);
+  if (fc) fc.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('#fc-name').value;
+    if (!name.trim()) { $('#fc-name').focus(); return; }
+    try { const c = await createCompany(name, $('#fc-offering').value); await go({ kind: 'company', id: c.id }, { skipGuard: true }); $('#np-name')?.focus(); }
+    catch (err) { toast(`Could not create company: ${err.message}`); }
+  });
+  const np = $('#new-project-form', main);
+  if (np) np.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (S.dirty && !(await save())) return;
+    try { const p = await createProject(S.view.id, $('#np-name').value); await go({ kind: 'project', id: p.id, step: 'context' }, { skipGuard: true }); $('#pj-changing')?.focus(); }
+    catch (err) { toast(`Could not create project: ${err.message}`); }
+  });
+  main.querySelectorAll('[data-field]').forEach((el) => el.addEventListener('input', () => {
+    if (S.draft.kind === 'company') S.draft[el.dataset.field] = el.value;
+    else { S.draft.context = S.draft.context || {}; S.draft.context[el.dataset.field] = el.value; }
+    markDirty();
+  }));
+  const pn = $('#pj-name', main);
+  if (pn) pn.addEventListener('input', () => { S.draft.name = pn.value; markDirty(); renderCrumbs(); });
+  $('#delete-project', main)?.addEventListener('click', deleteProjectFlow);
+  $('#delete-company', main)?.addEventListener('click', deleteCompanyFlow);
+}
+let readyTimer;
+function markDirty() {
+  if (!S.dirty) { S.dirty = true; renderSaveState(); }
+  if (S.view.kind === 'project') { clearTimeout(readyTimer); readyTimer = setTimeout(refreshReadiness, 250); }
+}
+function refreshReadiness() {
+  const card = $('#ready-card'); if (!card || S.view.kind !== 'project' || !S.draft?.context) return;
+  const r = readiness(S.draft.context || {});
+  card.querySelector('.small strong').textContent = `${r.n} of 5`;
+  card.querySelector('.meter span').style.width = `${r.n * 20}%`;
+  card.querySelectorAll('.ready li').forEach((li, i) => { li.className = r.items[i].ok ? 'y' : 'n'; li.querySelector('.mk').textContent = r.items[i].ok ? '✓' : ''; });
+}
+
+async function deleteProjectFlow() {
+  const p = S.draft;
+  const ok = await ask({ title: `Delete “${p.name}”?`, body: '<p>This permanently removes the project\'s context and anything saved in it. It cannot be undone.</p>', buttons: [{ v: 'no', label: 'Cancel', cls: 'ghost' }, { v: 'yes', label: 'Delete permanently', cls: 'danger' }] });
+  if (ok !== 'yes') return;
+  try {
+    await S.store.deleteProject(p.id);
+    S.projects = S.projects.filter((x) => x.id !== p.id);
+    S.dirty = false; toast('Project deleted');
+    await go({ kind: 'company', id: p.companyId }, { skipGuard: true });
+  } catch (e) { toast(`Delete failed: ${e.message}`); }
+}
+async function deleteCompanyFlow() {
+  const c = S.draft; const ids = projectsIn(c.id).map((p) => p.id);
+  const ok = await ask({ title: `Delete “${c.name}”?`, body: `<p>This permanently removes the company and its ${ids.length} project${ids.length === 1 ? '' : 's'}. It cannot be undone.</p>`, buttons: [{ v: 'no', label: 'Cancel', cls: 'ghost' }, { v: 'yes', label: 'Delete permanently', cls: 'danger' }] });
+  if (ok !== 'yes') return;
+  try {
+    await S.store.deleteCompany(c.id, ids);
+    S.companies = S.companies.filter((x) => x.id !== c.id);
+    S.projects = S.projects.filter((x) => x.companyId !== c.id);
+    S.dirty = false; toast('Company deleted');
+    const next = S.companies.slice().sort(byName)[0];
+    await go(next ? { kind: 'company', id: next.id } : { kind: 'empty' }, { skipGuard: true });
+  } catch (e) { toast(`Delete failed: ${e.message}`); }
+}
+
+/* ---------- Dialog, toast, drawer ---------- */
+let lastFocus = null;
+function ask({ title, body, buttons }) {
+  return new Promise((resolve) => {
+    lastFocus = document.activeElement;
+    const wrap = $('#modal'), box = $('#modal-box');
+    box.innerHTML = `<h2 id="modal-title">${esc(title)}</h2>${body}<div class="actions">${buttons.map((b) => `<button class="btn ${b.cls}" data-v="${esc(b.v)}">${esc(b.label)}</button>`).join('')}</div>`;
+    wrap.hidden = false;
+    const btns = [...box.querySelectorAll('button')];
+    btns[btns.length - 1].focus();
+    const done = (v) => { wrap.hidden = true; document.removeEventListener('keydown', onKey, true); lastFocus?.focus?.(); resolve(v); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); done(null); }
+      if (e.key === 'Tab') { // keep focus inside the dialog
+        const f = [...box.querySelectorAll('button,a[href]')]; const i = f.indexOf(document.activeElement);
+        if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+        else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    btns.forEach((b) => b.addEventListener('click', () => done(b.dataset.v)));
+    wrap.onclick = (e) => { if (e.target === wrap) done(null); };
+  });
+}
+let toastTimer;
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 2600); }
+function openSide() { $('#shell').classList.add('side-open'); $('#open-side').setAttribute('aria-expanded', 'true'); $('#scrim').hidden = false; $('#side').querySelector('button')?.focus(); }
+function closeSide() { $('#shell').classList.remove('side-open'); $('#open-side')?.setAttribute('aria-expanded', 'false'); $('#scrim').hidden = true; }
+
+function showPrivacy() {
+  ask({ title: 'Where your data lives', buttons: [{ v: 'ok', label: 'Close', cls: 'primary' }], body: `
+    <p><strong>Storage.</strong> ${esc(S.store.where)}</p>
+    <p style="margin-top:10px"><strong>What is sent to the model.</strong> Nothing is sent while you edit. When you press Run GTM analysis, the app sends this project's context, its company's details, and the project's earlier results, together with the agent's instructions. Other projects are never included.</p>
+    <p style="margin-top:10px"><strong>Deleting.</strong> Open a project and use Delete project at the bottom of the page. Deleting a company deletes all its projects. Deletion is permanent.</p>
+    <p style="margin-top:10px"><strong>No outside actions.</strong> The app drafts and stores. It never sends messages, publishes or spends on your behalf.</p>` });
+}
+
+/* ---------- Global wiring ---------- */
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-go-project],[data-go-company],[data-new-project],[data-privacy]');
+  if (!t) return;
+  if (t.dataset.goProject) go({ kind: 'project', id: t.dataset.goProject, step: 'context' });
+  else if (t.dataset.goCompany) go({ kind: 'company', id: t.dataset.goCompany });
+  else if (t.dataset.newProject) { if (await go({ kind: 'company', id: t.dataset.newProject })) $('#np-name')?.focus(); }
+  else if (t.hasAttribute('data-privacy')) showPrivacy();
+});
+$('#new-company').addEventListener('click', () => go({ kind: 'empty' }).then((ok) => ok && $('#fc-name')?.focus()));
+$('#open-privacy').addEventListener('click', showPrivacy);
+$('#open-side').addEventListener('click', openSide);
+$('#close-side').addEventListener('click', closeSide);
+$('#scrim').addEventListener('click', closeSide);
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && S.draft) { e.preventDefault(); save(); }
+  if (e.key === 'Escape' && $('#shell').classList.contains('side-open')) closeSide();
+});
+window.addEventListener('beforeunload', (e) => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('hashchange', () => { const v = viewFromHash(location.hash); if (v && JSON.stringify(v) !== JSON.stringify(S.view)) go(v); });
+
+/* ---------- Boot ---------- */
+async function boot() {
+  const inClaude = typeof window.claude?.use === 'function';
+  S.store = inClaude ? new ClaudeDbStore() : new ServerStore();
+  try {
+    await S.store.init();
+    const all = await S.store.listAll();
+    S.companies = all.companies; S.projects = all.projects;
+  } catch (e) {
+    $('#main').innerHTML = `<div class="banner err" role="alert">${esc(e.message || e)}</div><button class="btn primary" id="retry-boot">Try again</button>`;
+    $('#retry-boot').addEventListener('click', () => location.reload());
+    return;
+  }
+  const start = viewFromHash(location.hash) || viewFromHash(lsGet('gtm:last') || '');
+  if (start) return go(start, { skipGuard: true });
+  if (S.companies.length) return go({ kind: 'company', id: S.companies.slice().sort(byName)[0].id }, { skipGuard: true });
+  return go({ kind: 'empty' }, { skipGuard: true });
+}
+boot();
+}
