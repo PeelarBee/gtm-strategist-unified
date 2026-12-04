@@ -38,3 +38,10 @@ The core has no default industry, company or product case. A future extension ca
 Keep product briefs, customer information, research workbooks, campaign outputs, credentials and local environment files outside this repository. This repository contains only the reusable general agent, workflow, templates and reference library.
 
 Historical tools, prices and claims in the reference library require current verification before recommendations.
+
+
+## Workspace local
+
+La aplicación web está en [`gtm-strategist-workspace/`](gtm-strategist-workspace/README.md). Incluye empresas, proyectos, recomendaciones, planes y exportaciones. En Mac, abrí `gtm-strategist-workspace/Abrir GTM.command`. Consultá `LEEME-PRIMERO.md` en esa carpeta para configurar la API.
+
+Los datos locales (`data/`), dependencias y claves (`.env`) quedan fuera de Git. La app usa una copia local fijada de las instrucciones; actualizar el repositorio no sustituye esa copia automáticamente.
