@@ -77,7 +77,7 @@ class ServerStore {
   deletePlan(projectId) { return this.req('DELETE', `api/plans/${projectId}`); }
   async exportFile(filename, text) { // local server: an ordinary browser download
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    a.href = URL.createObjectURL(new Blob([text], { type: filename.endsWith('.pdf') ? 'application/pdf' : 'text/markdown;charset=utf-8' }));
     a.download = filename; document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     return 'saved';
@@ -693,6 +693,142 @@ function resultView(run) {
   </dl></details>`;
 }
 
+/* ---------- PDF export (self-contained, no external libraries) ----------
+   Lays out the report Markdown as an A4 PDF using the standard Helvetica fonts.
+   Text is written as WinAnsi hex strings, so the whole file is plain ASCII. */
+const HELV = (() => { // Helvetica advance widths for ASCII 32..126 (1/1000 em)
+  const w = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+  const m = new Map(); w.forEach((v, i) => m.set(32 + i, v)); return m;
+})();
+const WINANSI = { '€': 128, '‚': 130, '„': 132, '…': 133, '‘': 145, '’': 146, '“': 147, '”': 148, '•': 149, '–': 150, '—': 151, '™': 153 };
+const PDF_SUBST = { '→': '->', '←': '<-', '✓': 'v', '≥': '>=', '≤': '<=', '×': 'x', ' ': ' ' };
+function pdfCodes(s) { // string -> WinAnsi byte codes
+  const out = [];
+  for (const ch of String(s).normalize('NFC')) {
+    if (PDF_SUBST[ch] && PDF_SUBST[ch] !== ch) { for (const c of PDF_SUBST[ch]) out.push(c.charCodeAt(0)); continue; }
+    const cp = ch.codePointAt(0);
+    if (cp >= 32 && cp <= 126) out.push(cp);
+    else if (cp >= 160 && cp <= 255) out.push(cp);
+    else if (WINANSI[ch]) out.push(WINANSI[ch]);
+    else if (cp === 9) out.push(32);
+    else out.push(63); // '?'
+  }
+  return out;
+}
+const pdfWidth = (s, size, bold) => pdfCodes(s).reduce((a, c) => a + (HELV.get(c) || 556), 0) * size / 1000 * (bold ? 1.07 : 1);
+const pdfHex = (s) => '<' + pdfCodes(s).map((c) => c.toString(16).padStart(2, '0')).join('') + '>';
+function pdfWrap(text, size, bold, maxW) {
+  const lines = [];
+  for (const para of String(text).split('\n')) {
+    let line = '';
+    for (const word of para.split(/\s+/).filter(Boolean)) {
+      const tryL = line ? line + ' ' + word : word;
+      if (pdfWidth(tryL, size, bold) <= maxW) { line = tryL; continue; }
+      if (line) lines.push(line);
+      if (pdfWidth(word, size, bold) <= maxW) { line = word; continue; }
+      let part = ''; // break a very long word
+      for (const ch of word) { if (pdfWidth(part + ch, size, bold) > maxW) { lines.push(part); part = ch; } else part += ch; }
+      line = part;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+const mdPlain = (t) => String(t).replace(/\\\|/g, '|').replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1$2');
+
+function markdownToPdf(markdown, { title = '', footer = '' } = {}) {
+  const W = 595.28, H = 841.89, ML = 50, MR = 50, MT = 56, MB = 56, CW = W - ML - MR;
+  const pages = []; let ops = [], y = H - MT;
+  const newPage = () => { if (ops.length) pages.push(ops); ops = []; y = H - MT; };
+  const need = (h) => { if (y - h < MB) newPage(); };
+  const text = (s, x, yy, size, bold, gray = 0) => ops.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${gray} g ${x.toFixed(2)} ${yy.toFixed(2)} Td ${pdfHex(s)} Tj ET`);
+  const rule = (x1, x2, yy, gray = 0.75, wdt = 0.6) => ops.push(`${gray} G ${wdt} w ${x1.toFixed(2)} ${yy.toFixed(2)} m ${x2.toFixed(2)} ${yy.toFixed(2)} l S`);
+  const para = (s, { size = 10, bold = false, indent = 0, gray = 0, gap = 4, bullet = '' } = {}) => {
+    const lh = size * 1.38; const lines = pdfWrap(mdPlain(s), size, bold, CW - indent);
+    lines.forEach((l, i) => {
+      need(lh); y -= lh;
+      if (i === 0 && bullet) text(bullet, ML + indent - 11, y + 2, size, false, gray);
+      text(l, ML + indent, y + 2, size, bold, gray);
+    });
+    y -= gap;
+  };
+  const table = (rows) => {
+    const cells = (r) => r.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => mdPlain(c.trim()));
+    const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r)).map(cells);
+    if (!body.length) return;
+    const n = Math.max(...body.map((r) => r.length)); const size = n > 5 ? 7.5 : 8.5; const lh = size * 1.3; const pad = 3;
+    // column widths: proportional to content length, with a floor
+    const weight = Array.from({ length: n }, (_, i) => Math.max(...body.map((r) => Math.min(60, (r[i] || '').length)), 3));
+    const minW = Array.from({ length: n }, (_, i) => Math.min(CW / n, Math.max(24, ...body.map((r, k) => Math.max(0, ...(r[i] || '').split(/\s+/).map((wd) => pdfWidth(wd, size, k === 0)))))) + pad * 2 + 1);
+    const tot = weight.reduce((a, b) => a + b, 0); let cw = weight.map((v, i) => Math.max(minW[i], CW * v / tot));
+    const over = cw.reduce((a, b) => a + b, 0) - CW; const slack = cw.reduce((a, v, i) => a + (v - minW[i]), 0);
+    if (over > 0 && slack > 0) cw = cw.map((v, i) => v - over * (v - minW[i]) / slack); // shrink only the wide columns
+    else { const sc = CW / cw.reduce((a, b) => a + b, 0); cw = cw.map((v) => v * sc); }
+    const drawRow = (r, bold) => {
+      const wrapped = cw.map((w, i) => pdfWrap(r[i] || '', size, bold, w - pad * 2));
+      const h = Math.max(...wrapped.map((l) => l.length)) * lh + pad * 2;
+      if (y - h < MB) { newPage(); if (!bold) drawRow(body[0], true); }
+      let x = ML; const top = y;
+      if (bold) ops.push(`0.94 g ${ML.toFixed(2)} ${(top - h).toFixed(2)} ${CW.toFixed(2)} ${h.toFixed(2)} re f`);
+      wrapped.forEach((ls, i) => { ls.forEach((l, k) => text(l, x + pad, top - pad - (k + 1) * lh + 2, size, bold)); x += cw[i]; });
+      ops.push(`0.7 G 0.5 w ${ML.toFixed(2)} ${(top - h).toFixed(2)} ${CW.toFixed(2)} ${h.toFixed(2)} re S`);
+      x = ML; for (let i = 0; i < n - 1; i++) { x += cw[i]; ops.push(`${x.toFixed(2)} ${top.toFixed(2)} m ${x.toFixed(2)} ${(top - h).toFixed(2)} l S`); }
+      y = top - h;
+    };
+    body.forEach((r, i) => drawRow(r, i === 0));
+    y -= 8;
+  };
+  const lines = String(markdown).replace(/\r/g, '').split('\n'); let buf = [];
+  const flush = () => { if (buf.length) { para(buf.join(' '), { gap: 6 }); buf = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^```/.test(l)) { flush(); i++; while (i < lines.length && !/^```/.test(lines[i])) { para(lines[i] || ' ', { size: 8.5, gap: 0 }); i++; } y -= 4; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l)) { flush(); const rows = []; while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]); i--; table(rows); continue; }
+    const h = /^(#{1,6})\s+(.*)$/.exec(l);
+    if (h) {
+      flush(); const lv = h[1].length; const size = [18, 14, 12, 10.5, 10, 10][lv - 1];
+      y -= lv <= 2 ? 10 : 6; need(size * 3);
+      para(h[2], { size, bold: true, gap: lv <= 2 ? 2 : 3 });
+      if (lv <= 2) { rule(ML, W - MR, y + 1); y -= 6; }
+      continue;
+    }
+    const li = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/.exec(l);
+    if (li) { flush(); const ind = 14 + Math.min(2, Math.floor(li[1].length / 2)) * 12; para(li[4], { indent: ind, bullet: li[3] ? li[3] + '.' : '•', gap: 2 }); continue; }
+    if (/^\s*>\s?/.test(l)) { flush(); para(l.replace(/^\s*>\s?/, ''), { indent: 10, gray: 0.35, size: 9.5 }); continue; }
+    if (/^\s*(---|\*\*\*)\s*$/.test(l)) { flush(); need(10); y -= 5; rule(ML, W - MR, y); y -= 5; continue; }
+    if (!l.trim()) { flush(); continue; }
+    buf.push(l.trim());
+  }
+  flush(); newPage();
+  // footers, then serialize
+  const N = pages.length;
+  pages.forEach((p, i) => {
+    p.push(`0.8 G 0.5 w ${ML} ${MB - 18} m ${W - MR} ${MB - 18} l S`);
+    if (footer) p.push(`BT /F1 8 Tf 0.45 g ${ML} ${MB - 30} Td ${pdfHex(footer)} Tj ET`);
+    const pn = `Page ${i + 1} of ${N}`;
+    p.push(`BT /F1 8 Tf 0.45 g ${(W - MR - pdfWidth(pn, 8)).toFixed(2)} ${MB - 30} Td ${pdfHex(pn)} Tj ET`);
+  });
+  const objs = [];
+  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  const font = (base) => `<< /Type /Font /Subtype /Type1 /BaseFont /${base} /Encoding /WinAnsiEncoding >>`;
+  objs[3] = font('Helvetica'); objs[4] = font('Helvetica-Bold');
+  objs[5] = `<< /Title ${pdfHex(title)} /Producer ${pdfHex('GTM Strategist workspace')} >>`;
+  const kids = [];
+  pages.forEach((p, i) => {
+    const pid = 6 + i * 2, cid = pid + 1; const stream = p.join('\n');
+    objs[pid] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cid} 0 R >>`;
+    objs[cid] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+    kids.push(`${pid} 0 R`);
+  });
+  objs[2] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${N} >>`;
+  let out = '%PDF-1.4\n'; const offs = [];
+  for (let i = 1; i < objs.length; i++) { offs[i] = out.length; out += `${i} 0 obj\n${objs[i]}\nendobj\n`; }
+  const xref = out.length;
+  out += `xref\n0 ${objs.length}\n0000000000 65535 f \n` + offs.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
+  out += `trailer\n<< /Size ${objs.length} /Root 1 0 R /Info 5 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return out;
+}
+
 /* ---------- Screen 3: Plan & decisions ---------- */
 // One plan per project (record id = project id). It starts as a Draft seeded
 // from an analysis; you edit it, save it and approve it. Approving only changes
@@ -804,12 +940,16 @@ function viewPlan() {
       <div class="card"><h3>Export</h3>
         <p class="small">Downloads what is on screen, including unsaved edits, marked ${pl.status === 'approved' ? 'Approved' : 'Draft'}.</p>
         <div class="export-btns" style="margin-top:10px">
-          <button class="btn ghost full" type="button" data-export="plan-md">Plan (.md)</button>
-          <button class="btn ghost full" type="button" data-export="report-md">Full project report (.md)</button>
-          <button class="btn ghost full" type="button" data-export="report-html">Full report, printable (.html → PDF)</button>
-          <button class="link-btn" type="button" data-export="copy">Copy plan Markdown</button>
+          <button class="btn ghost full" type="button" data-export="plan-pdf">Plan (PDF)</button>
+          <button class="btn ghost full" type="button" data-export="report-pdf">Full project report (PDF)</button>
+          <details class="more"><summary class="small">Other formats</summary>
+            <div class="export-btns" style="margin-top:8px">
+              <button class="btn ghost full" type="button" data-export="plan-md">Plan (.md)</button>
+              <button class="btn ghost full" type="button" data-export="report-md">Full report (.md)</button>
+              <button class="link-btn" type="button" data-export="copy">Copy plan Markdown</button>
+            </div></details>
         </div>
-        <p class="small" style="margin-top:10px">The full report adds the context, the latest recommendation and its draft deliverable. Open the .html file and use Print → Save as PDF.</p>
+        <p class="small" style="margin-top:10px"><strong>Plan</strong>: the decision, actions, approvals and open questions. <strong>Full report</strong> adds the context, the latest recommendation and its draft deliverable.</p>
       </div>
       ${privacyCard()}
     </aside></div></div>`;
@@ -862,14 +1002,6 @@ function reportMarkdown(pl, p, c) {
   out.push(demote(planMarkdown(pl, p, c).replace(/^# Plan: .*\n/, '## 4. Plan\n'), 1).replace(/^### 4\. Plan/m, '## 4. Plan'));
   return out.join('\n');
 }
-function reportHtml(markdown, title) {
-  const css = `body{font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;color:#1a1a1a;max-width:860px;margin:32px auto;padding:0 20px}
-h1{font-size:26px}h2{font-size:20px;margin-top:28px;border-bottom:1px solid #ddd;padding-bottom:4px}h3{font-size:17px}h4,h5,h6{font-size:15px}
-table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0}th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top}th{background:#f3f3f3}
-blockquote{margin:12px 0;padding:8px 12px;border-left:3px solid #999;background:#f7f7f7}code{font-size:.9em}pre{white-space:pre-wrap}
-@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}`;
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${css}</style></head><body>${md(markdown, 0)}</body></html>\n`;
-}
 async function exportPlan(kind) {
   const p = projectOf(S.view.id) || S.draft; const c = companyOf(p.companyId);
   const base = `${slug(p.name)}-${S.plan.status === 'approved' ? 'approved' : 'draft'}`;
@@ -882,8 +1014,10 @@ async function exportPlan(kind) {
   const files = {
     'plan-md': [`${base}-plan.md`, planMd],
     'report-md': [`${base}-report.md`, reportMarkdown(S.plan, p, c)],
-    'report-html': [`${base}-report.html`, reportHtml(reportMarkdown(S.plan, p, c), `GTM report: ${p.name}`)],
   };
+  const footer = `${c?.name || ''} · ${p.name} · ${S.plan.status === 'approved' ? 'Approved' : 'DRAFT, not approved'}`;
+  if (kind === 'plan-pdf') files[kind] = [`${base}-plan.pdf`, markdownToPdf(planMd, { title: `Plan: ${p.name}`, footer })];
+  if (kind === 'report-pdf') files[kind] = [`${base}-report.pdf`, markdownToPdf(reportMarkdown(S.plan, p, c), { title: `GTM report: ${p.name}`, footer })];
   const [name, text] = files[kind];
   try {
     const r = await S.store.exportFile(name, text);

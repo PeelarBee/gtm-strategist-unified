@@ -95,7 +95,7 @@ Exports (what is on screen, including unsaved edits):
 
 - **Plan (.md)**: decision, action table, approvals, open questions, notes.
 - **Full project report (.md)**: context, latest recommendation with workflow and references, draft deliverable, and the plan.
-- **Full report, printable (.html)**: the same report as a standalone page with no scripts. Open it and use Print → Save as PDF.
+- **PDF**: Plan (PDF) and Full project report (PDF), generated in the page itself (no external services or libraries).
 
 In the claude.ai preview, claude.ai asks you to confirm each download.
 
