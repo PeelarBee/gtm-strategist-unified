@@ -7,7 +7,7 @@ review its recommendation and turn it into a plan.
 | Screen | Status |
 |---|---|
 | 1. Projects & context | Built and verified |
-| 2. Recommendation | Built; a live run verified in the preview (a second, different project still to run) |
+| 2. Recommendation | Built and verified with a live run in the preview |
 | 3. Plan & decisions | Built and verified (edit, save, reload, approve, export) |
 
 ## Two ways to run it
