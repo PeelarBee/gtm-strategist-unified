@@ -332,3 +332,7 @@ input.is-tbd{border-style:dashed;color:var(--amber)}
 .tl-legend .done i{background:var(--green);border-radius:3px}
 .tl-legend .overdue i{background:var(--red);transform:rotate(45deg);border-radius:1px}
 @media(max-width:700px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.checklist li{grid-template-columns:auto minmax(0,1fr)}.checklist .ck-meta{grid-column:2;text-align:left;white-space:normal}}
+.usage-kpis{margin-bottom:16px}
+.usage-table td,.usage-table th{white-space:nowrap}
+.who{display:inline-flex;align-items:center;gap:8px}
+.who img{border-radius:50%}

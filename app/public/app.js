@@ -116,7 +116,8 @@ class ClaudeDbStore {
     const embedded = document.getElementById('agent-sources');
     if (embedded) { const a = JSON.parse(embedded.textContent); this.sources = a.files; this.version = a.version; }
     this.sample = await window.claude.use('sample');
-    this.db = db;
+    this.db = db; this.user = user; this.uid = uid;
+    this.isOwner = Boolean(await user.isOwner().catch(() => false));
     this.col = db.collection(`data/users/${uid}`);
     this.where = 'Your private area of this artifact\'s claude.ai database (data/users/<your id>). Nobody else who opens the link can read it, including editors. One record per company, project, analysis and plan.';
   }
@@ -148,6 +149,25 @@ class ClaudeDbStore {
     return { ok: true, label: 'Claude on your claude.ai account (asks permission on first run)' };
   }
   async getPlan(projectId) { const s = await this.col.doc(`plan_${projectId}`).get(); return s.exists ? structuredClone(s.data()) : null; }
+  // Usage record: one per person at usage/<their id>. They write only their own;
+  // only the artifact's owner can read the list. No content, only counts and dates.
+  async trackUsage(patch = {}) {
+    try {
+      const ref = this.db.collection('usage').doc(this.uid);
+      const snap = await ref.get(); const cur = snap.exists ? snap.data() : null; const now = nowIso();
+      const next = { userId: this.uid, firstSeen: cur?.firstSeen || now, lastSeen: now,
+        opens: (cur?.opens || 0) + (patch.open ? 1 : 0), runs: (cur?.runs || 0) + (patch.run ? 1 : 0),
+        companies: patch.companies ?? cur?.companies ?? 0, projects: patch.projects ?? cur?.projects ?? 0 };
+      await ref.set(next);
+    } catch { /* view-only access or offline: usage is best-effort */ }
+  }
+  async listUsage() {
+    const snap = await this.db.collection('usage').get();
+    const rows = snap.docs.map((d) => structuredClone(d.data()));
+    let profiles = {};
+    try { profiles = await this.user.profiles(rows.map((r) => r.userId)); } catch { /* names unavailable */ }
+    return rows.map((r) => ({ ...r, name: profiles[r.userId]?.name || '', guest: Boolean(profiles[r.userId]?.guest), avatarUrl: profiles[r.userId]?.avatarUrl || '' }));
+  }
   async savePlan(plan) { await this.col.doc(`plan_${plan.id}`).set(plan); return plan; }
   async deletePlan(projectId) { await this.col.doc(`plan_${projectId}`).delete(); }
   async listSources(projectId) {
@@ -319,12 +339,14 @@ async function createCompany(name, offering) {
   const c = { kind: 'company', id: newId(), name: name.trim() || 'Untitled company', offering: offering.trim(), website: '', notes: '', createdAt: nowIso(), updatedAt: nowIso() };
   await S.store.saveCompany(c);
   S.companies.push(c);
+  S.store.trackUsage?.({ companies: S.companies.length, projects: S.projects.length });
   return c;
 }
 async function createProject(companyId, name) {
   const p = { kind: 'project', id: newId(), companyId, name: name.trim() || 'Untitled project', context: { stage: '' }, createdAt: nowIso(), updatedAt: nowIso() };
   await S.store.saveProject(p);
   S.projects.push(p);
+  S.store.trackUsage?.({ companies: S.companies.length, projects: S.projects.length });
   return p;
 }
 
@@ -334,6 +356,7 @@ function render() {
   const v = S.view, main = $('#main');
   if (v.kind === 'empty') main.innerHTML = viewEmpty();
   else if (v.kind === 'company') main.innerHTML = viewCompany();
+  else if (v.kind === 'usage') { main.innerHTML = viewUsage(); setTimeout(loadUsage); }
   else if (v.kind === 'project' && v.step === 'recommendation') main.innerHTML = viewRecommendation();
   else if (v.kind === 'project' && v.step === 'plan') main.innerHTML = viewPlan();
   else if (v.kind === 'project') main.innerHTML = viewProject();
@@ -378,7 +401,8 @@ function renderCrumbs() {
     el.innerHTML = `<span class="c-co">${esc(c?.name)}</span><span class="c-sep">/</span><span class="c-pj">${esc(p?.name || 'Untitled project')}</span>`;
   } else if (v.kind === 'company') {
     el.innerHTML = `<span class="c-pj">${esc(S.draft?.name || companyOf(v.id)?.name)}</span><span class="c-none">· no project open</span>`;
-  } else el.innerHTML = '<span class="c-none">No company open</span>';
+  } else if (v.kind === 'usage') el.innerHTML = '<span class="c-pj">Usage</span><span class="c-none">· owner only</span>';
+  else el.innerHTML = '<span class="c-none">No company open</span>';
 }
 
 const STEPS = [
@@ -507,7 +531,7 @@ function viewProject() {
 
 function privacyCard() {
   return `<div class="card"><h3>Your data</h3>
-    <dl class="kv"><dt>Stored</dt><dd>${esc(S.store.label)}</dd><dt>Sent to a model</dt><dd>Only when you press Run GTM analysis: this project's saved context, company details and earlier results.</dd></dl>
+    <dl class="kv"><dt>Stored</dt><dd>${esc(S.store.label)}</dd><dt>Sent to a model</dt><dd>Only when you press Run GTM analysis: this project's saved context, company details and earlier results.</dd>${S.store.trackUsage ? '<dt>Owner sees</dt><dd>That you opened the app, when, and your number of projects and analyses. Not their content.</dd>' : ''}</dl>
     <button class="link-btn" type="button" data-privacy>Details and deleting data</button></div>`;
 }
 
@@ -661,6 +685,7 @@ async function runAnalysis() {
   const ctl = new AbortController();
   S.live.set(pid, { run: { status: 'running', stage: 'starting', createdAt: nowIso() }, ctl });
   render();
+  S.store.trackUsage?.({ run: true });
   try {
     const prior = S.runs.filter((r) => r.status === 'done');
     const fin = await S.store.startRun(project, company, prior, (u) => onRunUpdate(pid, u), ctl.signal);
@@ -1440,6 +1465,7 @@ async function deleteProjectFlow() {
   try {
     await S.store.deleteProject(p.id);
     S.projects = S.projects.filter((x) => x.id !== p.id);
+    S.store.trackUsage?.({ companies: S.companies.length, projects: S.projects.length });
     S.dirty = false; toast('Project deleted');
     await go({ kind: 'company', id: p.companyId }, { skipGuard: true });
   } catch (e) { toast(`Delete failed: ${e.message}`); }
@@ -1452,6 +1478,7 @@ async function deleteCompanyFlow() {
     await S.store.deleteCompany(c.id, ids);
     S.companies = S.companies.filter((x) => x.id !== c.id);
     S.projects = S.projects.filter((x) => x.companyId !== c.id);
+    S.store.trackUsage?.({ companies: S.companies.length, projects: S.projects.length });
     S.dirty = false; toast('Company deleted');
     const next = S.companies.slice().sort(byName)[0];
     await go(next ? { kind: 'company', id: next.id } : { kind: 'empty' }, { skipGuard: true });
@@ -1492,8 +1519,34 @@ function showPrivacy() {
     <p><strong>Storage.</strong> ${esc(S.store.where)}</p>
     <p style="margin-top:10px"><strong>What is sent to the model.</strong> Nothing is sent while you edit. When you press Run GTM analysis, the app sends this project's context, its company's details, and the project's earlier results, together with the agent's instructions. Other projects are never included.</p>
     <p style="margin-top:10px"><strong>Deleting.</strong> Open a project and use Delete project at the bottom of the page. Deleting a company deletes all its projects. Deletion is permanent.</p>
+    ${S.store.trackUsage ? '<p style="margin-top:10px"><strong>Usage the owner can see.</strong> The owner of this app sees that you opened it, when, and how many companies, projects and analyses you have. Never their content.</p>' : ''}
     <p style="margin-top:10px"><strong>No outside actions.</strong> The app drafts and stores. It never sends messages, publishes or spends on your behalf.</p>` });
 }
+
+/* ---------- Usage (owner only, claude.ai preview) ---------- */
+function viewUsage() {
+  return `<div class="wrap"><div class="page-head"><div><h1>Usage</h1><p class="lede">Who has opened the app, when, and how much they use it. Never what they wrote: projects stay private to each person.</p></div></div>
+    <div id="usage-body"><p class="loading">Loading…</p></div>
+    <p class="small" style="margin-top:14px">Counts start from when this was added (Dec 4, 2026). Someone shared as Viewer cannot save anything, so they are not counted: share as Contributor. Only you, the owner, can see this page.</p></div>`;
+}
+async function loadUsage() {
+  const el = $('#usage-body'); if (!el) return;
+  try {
+    const rows = (await S.store.listUsage()).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    if (S.view.kind !== 'usage') return;
+    const active = rows.filter((r) => r.projects > 0 || r.runs > 0).length;
+    el.innerHTML = `<div class="kpis usage-kpis">
+        <div class="kpi"><p class="kpi-label">People who opened it</p><p class="kpi-value">${rows.length}</p></div>
+        <div class="kpi"><p class="kpi-label">Created a project</p><p class="kpi-value">${rows.filter((r) => r.projects > 0).length}</p></div>
+        <div class="kpi"><p class="kpi-label">Ran an analysis</p><p class="kpi-value">${rows.filter((r) => r.runs > 0).length}</p></div>
+        <div class="kpi"><p class="kpi-label">Only opened</p><p class="kpi-value">${rows.length - active}</p></div></div>
+      ${rows.length ? `<div class="scroll"><table class="md-table usage-table"><thead><tr><th>Person</th><th>First opened</th><th>Last opened</th><th>Opens</th><th>Projects</th><th>Analyses run</th></tr></thead><tbody>
+        ${rows.map((r) => `<tr><td><span class="who"><img src="${esc(r.avatarUrl)}" alt="" width="24" height="24">${esc(r.name || 'Someone')}${r.userId === S.store.uid ? ' <span class="small">(you)</span>' : ''}${r.guest ? ' <span class="pill warn">Guest</span>' : ''}</span></td>
+          <td>${esc(fmtTime(r.firstSeen))}</td><td>${esc(fmtTime(r.lastSeen))}</td><td>${r.opens || 0}</td><td>${r.projects || 0}</td><td>${r.runs || 0}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small" style="margin-top:12px">Nobody has opened it yet.</p>'}`;
+  } catch (e) { el.innerHTML = `<div class="banner err" role="alert">Could not load usage: ${esc(e.message || e)}</div>`; }
+}
+$('#open-usage').addEventListener('click', () => go({ kind: 'usage' }));
 
 /* ---------- Global wiring ---------- */
 document.addEventListener('click', async (e) => {
@@ -1524,6 +1577,8 @@ async function boot() {
     await S.store.init();
     const all = await S.store.listAll();
     S.companies = all.companies; S.projects = all.projects;
+    S.store.trackUsage?.({ open: true, companies: S.companies.length, projects: S.projects.length });
+    if (S.store.isOwner) $('#open-usage').hidden = false;
   } catch (e) {
     $('#main').innerHTML = `<div class="banner err" role="alert">${esc(e.message || e)}</div><button class="btn primary" id="retry-boot">Try again</button>`;
     $('#retry-boot').addEventListener('click', () => location.reload());
